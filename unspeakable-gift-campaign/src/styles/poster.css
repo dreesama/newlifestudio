@@ -1,0 +1,141 @@
+/* Studio Review Shell — bypassed cleanly when ?render=true */
+.studio-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 24px 28px 48px;
+  gap: 16px;
+  background: radial-gradient(circle at 50% 0%, #1d1712 0%, #0a0908 72%);
+}
+
+.studio-toolbar {
+  width: 100%;
+  max-width: 1440px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 18px;
+  border: 1px solid rgba(234, 224, 206, 0.12);
+  background: rgba(16, 13, 11, 0.88);
+  backdrop-filter: blur(12px);
+}
+
+.studio-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #dfc596;
+}
+
+.studio-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #60bc67;
+}
+
+.studio-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.studio-divider {
+  width: 1px;
+  height: 18px;
+  background: rgba(234, 224, 206, 0.14);
+  margin: 0 4px;
+}
+
+.studio-btn {
+  appearance: none;
+  border: 1px solid rgba(234, 224, 206, 0.16);
+  background: transparent;
+  color: rgba(234, 224, 206, 0.78);
+  padding: 6px 11px;
+  font-family: 'Inter', sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: border-color 160ms ease, color 160ms ease, background-color 160ms ease;
+}
+
+.studio-btn:hover {
+  border-color: rgba(207, 175, 120, 0.55);
+  color: #faf5eb;
+}
+
+.studio-btn.active {
+  border-color: #cfaf78;
+  background: rgba(207, 175, 120, 0.16);
+  color: #faf5eb;
+}
+
+.studio-stage {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  width: 100%;
+  overflow-x: auto;
+}
+
+.poster-frame-wrapper {
+  position: relative;
+  box-shadow: 0 40px 100px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(234, 224, 206, 0.09);
+  transform-origin: top left;
+}
+
+/* Pure headless render & 16:9 PDF export mode */
+.render-stage {
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background: #0d0b09;
+}
+
+@page {
+  size: 1920px 1080px;
+  margin: 0;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    width: 1920px;
+    height: 1080px;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #0d0b09 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+}
+
+/* 16:9 Widescreen Television Master Canvas */
+.poster-root {
+  position: relative;
+  width: 1920px;
+  height: 1080px;
+  overflow: hidden;
+  background-color: #0d0b09;
+  user-select: none;
+  isolation: isolate;
+}
+
+.poster-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}

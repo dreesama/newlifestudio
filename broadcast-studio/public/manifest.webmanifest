@@ -1,0 +1,19 @@
+{
+  "name": "New Life Studio Remote",
+  "short_name": "NL Remote",
+  "description": "Wireless mobile remote control for New Life Broadcast Studio — switch cameras, layouts, lyrics, presentation slides, and OBS over LAN.",
+  "start_url": "/remote",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0e0e10",
+  "theme_color": "#0e0e10",
+  "icons": [
+    {
+      "src": "/brand/new-life-logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

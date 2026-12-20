@@ -1,0 +1,33 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+.vite/
+broadcast-studio/mobile-android/build/
+
+# Large generated campaign exports
+exports/
+
+# Secrets, private keys, signing keystores, and machine-specific LAN certs
+.env
+.env.*
+*.jks
+*.keystore
+*.pem
+*.key
+*.p12
+broadcast-studio/data/certs/
+
+# SQLite transient journal files & local backups
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+broadcast-studio/data/backups/
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

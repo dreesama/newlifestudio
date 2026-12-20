@@ -1,0 +1,347 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    --studio-bg: #0e0e10;
+    --studio-sidebar: #121215;
+    --studio-panel: #16161a;
+    --studio-surface: #1f1f24;
+    --studio-border: rgba(255, 255, 255, 0.09);
+    --studio-ink: #f4f4f6;
+    --studio-muted: #94949e;
+    --studio-accent: #e4e4e8;
+    --studio-accent-ink: #0e0e10;
+    --studio-accent-soft: rgba(228, 228, 232, 0.14);
+    --tally-pgm: #e53935;
+    --tally-pvw: #22c55e;
+  }
+
+  html, body, #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    background-color: var(--studio-bg);
+    color: var(--studio-ink);
+  }
+
+  html.renderer-transparent,
+  html.renderer-transparent body,
+  html.renderer-transparent #root,
+  body.renderer-transparent,
+  body.renderer-transparent #root {
+    background: transparent !important;
+    background-color: transparent !important;
+    overflow: hidden;
+  }
+}
+
+/* Unified Dynamic Theme Utility Classes */
+.bg-studio-app { background-color: var(--studio-bg); }
+.bg-studio-sidebar { background-color: var(--studio-sidebar); }
+.bg-studio-panel { background-color: var(--studio-panel); }
+.bg-studio-surface { background-color: var(--studio-surface); }
+.border-studio { border-color: var(--studio-border); }
+.text-studio-ink { color: var(--studio-ink); }
+.text-studio-muted { color: var(--studio-muted); }
+.text-studio-accent { color: var(--studio-accent); }
+
+.btn-primary {
+  background-color: var(--studio-accent);
+  color: var(--studio-accent-ink);
+  font-weight: 600;
+  transition: opacity 140ms ease, transform 90ms ease;
+}
+.btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+.btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn-surface {
+  background-color: var(--studio-surface);
+  color: var(--studio-ink);
+  border: 1px solid var(--studio-border);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.btn-surface:hover:not(:disabled) {
+  border-color: var(--studio-accent);
+}
+
+.studio-rack {
+  background-color: var(--studio-panel);
+  border: 1px solid var(--studio-border);
+}
+
+.studio-pad {
+  background-color: var(--studio-surface);
+  border: 1px solid var(--studio-border);
+  color: var(--studio-ink);
+  transition: border-color 140ms ease, background-color 140ms ease, transform 90ms ease;
+}
+.studio-pad:hover:not(:disabled) {
+  border-color: var(--studio-accent);
+}
+.studio-pad:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.studio-input {
+  background-color: var(--studio-bg);
+  border: 1px solid var(--studio-border);
+  color: var(--studio-ink);
+}
+.studio-input:focus {
+  outline: none;
+  border-color: var(--studio-accent);
+}
+
+/* Calm Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.font-serif-broadcast {
+  font-family: "Cormorant Garamond", "Playfair Display", Georgia, serif;
+}
+.font-display-broadcast {
+  font-family: "Archivo Black", "Inter", sans-serif;
+}
+.font-script-broadcast {
+  font-family: "Alex Brush", "Great Vibes", cursive;
+}
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.film-grain-overlay {
+  background-image: url('/brand/film-grain.png');
+  background-repeat: repeat;
+  background-size: 256px 256px;
+  mix-blend-mode: overlay;
+  opacity: 0.12;
+  pointer-events: none;
+}
+
+/* =====================================================================
+   CINEMA-GRADE CHURCH BROADCAST STINGERS & LOWER-THIRD CHOREOGRAPHY
+   Zero glowing orbs, zero spinning rings — precision masked mattes
+   ===================================================================== */
+
+@keyframes nlFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes nlDissolveIn {
+  from { opacity: 0; transform: scale(1.015); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes nlLyricSmooth {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes stageCrossfadeIn {
+  from { opacity: 0; transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes stageCrossfadeOut {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 0; transform: translate3d(0, -6px, 0); }
+}
+
+@keyframes stageFlowUpIn {
+  from { opacity: 0; transform: translate3d(0, 26px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes stageFlowUpOut {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 0; transform: translate3d(0, -24px, 0); }
+}
+
+@keyframes stageBannerDrift {
+  0%   { transform: scale(1.06) translate3d(-0.8%, -0.5%, 0); }
+  50%  { transform: scale(1.12) translate3d(0.8%, 0.6%, 0); }
+  100% { transform: scale(1.06) translate3d(-0.8%, -0.5%, 0); }
+}
+
+@keyframes stageLiveMatteDriftA {
+  0%   { transform: translate3d(-10%, -8%, 0) scale(1.0); opacity: 0.55; }
+  50%  { transform: translate3d(12%, 6%, 0) scale(1.14); opacity: 0.9; }
+  100% { transform: translate3d(-10%, -8%, 0) scale(1.0); opacity: 0.55; }
+}
+
+@keyframes stageLiveMatteDriftB {
+  0%   { transform: translate3d(12%, 10%, 0) scale(1.1); opacity: 0.75; }
+  50%  { transform: translate3d(-10%, -6%, 0) scale(0.96); opacity: 0.4; }
+  100% { transform: translate3d(12%, 10%, 0) scale(1.1); opacity: 0.75; }
+}
+
+.anim-stage-in {
+  animation: stageCrossfadeIn 560ms cubic-bezier(0.37, 0, 0.63, 1) both;
+  will-change: opacity, transform;
+}
+
+.anim-stage-out {
+  animation: stageCrossfadeOut 520ms cubic-bezier(0.37, 0, 0.63, 1) both;
+  will-change: opacity, transform;
+}
+
+.anim-flow-in {
+  animation: stageFlowUpIn 600ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: opacity, transform;
+}
+
+.anim-flow-out {
+  animation: stageFlowUpOut 540ms cubic-bezier(0.37, 0, 0.63, 1) both;
+  will-change: opacity, transform;
+}
+
+.anim-banner-drift {
+  animation: stageBannerDrift 42s ease-in-out infinite;
+  will-change: transform;
+}
+
+.anim-live-matte-a {
+  animation: stageLiveMatteDriftA 22s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.anim-live-matte-b {
+  animation: stageLiveMatteDriftB 30s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes nlLowerThirdMask {
+  from { opacity: 0; clip-path: inset(0 100% 0 0); transform: translateX(-12px); }
+  to { opacity: 1; clip-path: inset(0 0 0 0); transform: translateX(0); }
+}
+
+@keyframes nlQrSlideIn {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes nlTickerScroll {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+
+/* =====================================================================
+   SILKY CINEMA CHURCH BROADCAST STINGERS
+   Feathered velvet sweeps, gentle sine curves, zero harsh flashes
+   ===================================================================== */
+
+/* 1. Silk Veil — Feathered velvet sweep left-to-right */
+@keyframes stingerSilkVeil {
+  0%   { transform: translate3d(-100%, 0, 0); opacity: 0.4; }
+  26%  { transform: translate3d(-15%, 0, 0); opacity: 1; }
+  74%  { transform: translate3d(15%, 0, 0); opacity: 1; }
+  100% { transform: translate3d(100%, 0, 0); opacity: 0.4; }
+}
+
+@keyframes stingerAmbientBreath {
+  0%   { opacity: 0; transform: scale(0.96); }
+  28%  { opacity: 1; transform: scale(1.0); }
+  72%  { opacity: 1; transform: scale(1.03); }
+  100% { opacity: 0; transform: scale(1.05); }
+}
+
+/* Gentle, jitter-free editorial typography breath (GPU transform + opacity only) */
+@keyframes stingerTypeBreath {
+  0%, 16%   { opacity: 0; transform: translate3d(0, 16px, 0) scale(0.985); }
+  34%       { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  70%       { opacity: 1; transform: translate3d(0, -2px, 0) scale(1.008); }
+  88%, 100% { opacity: 0; transform: translate3d(0, -12px, 0) scale(1.015); }
+}
+
+@keyframes stingerSubBreath {
+  0%, 22%   { opacity: 0; transform: translate3d(0, 12px, 0); }
+  40%       { opacity: 0.92; transform: translate3d(0, 0, 0); }
+  70%       { opacity: 0.92; transform: translate3d(0, 0, 0); }
+  86%, 100% { opacity: 0; transform: translate3d(0, -8px, 0); }
+}
+
+@keyframes stingerCrestBreath {
+  0%, 14%   { opacity: 0; transform: scale(0.92); }
+  34%       { opacity: 1; transform: scale(1); }
+  72%       { opacity: 1; transform: scale(1.02); }
+  88%, 100% { opacity: 0; transform: scale(0.98); }
+}
+
+/* 2. Sanctuary Letterbox — Soft cinema curtains easing gently in and back out */
+@keyframes stingerLetterboxTop {
+  0%   { transform: translate3d(0, -100%, 0); opacity: 0.6; }
+  30%  { transform: translate3d(0, 0%, 0); opacity: 1; }
+  70%  { transform: translate3d(0, 0%, 0); opacity: 1; }
+  100% { transform: translate3d(0, -100%, 0); opacity: 0.6; }
+}
+
+@keyframes stingerLetterboxBottom {
+  0%   { transform: translate3d(0, 100%, 0); opacity: 0.6; }
+  30%  { transform: translate3d(0, 0%, 0); opacity: 1; }
+  70%  { transform: translate3d(0, 0%, 0); opacity: 1; }
+  100% { transform: translate3d(0, 100%, 0); opacity: 0.6; }
+}
+
+@keyframes stingerHairlineDraw {
+  0%, 20%   { transform: scaleX(0); opacity: 0; }
+  40%       { transform: scaleX(1); opacity: 0.9; }
+  70%       { transform: scaleX(1); opacity: 0.9; }
+  86%, 100% { transform: scaleX(0); opacity: 0; }
+}
+
+@keyframes stingerPillarDraw {
+  0%, 16%   { transform: scaleY(0); opacity: 0; }
+  36%       { transform: scaleY(1); opacity: 0.95; }
+  72%       { transform: scaleY(1); opacity: 0.95; }
+  88%, 100% { transform: scaleY(0); opacity: 0; }
+}
+
+/* 3. Cinema Chapter Plate — Ultra-smooth dissolve + slow drift */
+@keyframes stingerCinemaEnvelope {
+  0%   { opacity: 0; }
+  24%  { opacity: 1; }
+  76%  { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes stingerKenBurns {
+  0%   { transform: scale(1.0) translate3d(0, 0, 0); }
+  100% { transform: scale(1.06) translate3d(-1%, 0, 0); }
+}
+
+/* 4. Mist Horizon — Soft diagonal silk wash */
+@keyframes stingerMistSweep {
+  0%   { transform: translate3d(-115%, 0, 0) skewX(-10deg); opacity: 0; }
+  26%  { transform: translate3d(-10%, 0, 0) skewX(-10deg); opacity: 1; }
+  74%  { transform: translate3d(10%, 0, 0) skewX(-10deg); opacity: 1; }
+  100% { transform: translate3d(115%, 0, 0) skewX(-10deg); opacity: 0; }
+}
+
+.anim-fade { animation: nlFadeIn 0.35s ease-out both; }
+.anim-dissolve { animation: nlDissolveIn 0.6s ease-out both; }
+.anim-slide-up { animation: nlLyricSmooth 0.28s cubic-bezier(0.22, 1, 0.36, 1) both; }
+.anim-lower-third { animation: nlLowerThirdMask 0.48s cubic-bezier(0.16, 1, 0.3, 1) both; }
+.anim-qr-in { animation: nlQrSlideIn 0.4s cubic-bezier(0.16, 1, 0.3, 1) both; }
+
+.ticker-track-slow { animation: nlTickerScroll 42s linear infinite; }
+.ticker-track-normal { animation: nlTickerScroll 28s linear infinite; }
+.ticker-track-fast { animation: nlTickerScroll 18s linear infinite; }
