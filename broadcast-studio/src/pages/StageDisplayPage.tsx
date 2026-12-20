@@ -14,6 +14,8 @@ import {
   Tv,
   Type,
   Upload,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -25,6 +27,7 @@ import type {
   StageDisplayStyle,
 } from '../../shared/types';
 import { apiJson, apiUpload } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import { DEFAULT_STAGE_STYLE, StageDisplayCanvas } from '../renderers/StageConfidenceRenderer';
 import { ScaledStageFrame } from '../components/ScaledStageFrame';
 import { useToast } from '../components/ToastContext';
@@ -43,9 +46,11 @@ export const StageDisplayPage: React.FC<StageDisplayPageProps> = ({
   const { pushToast } = useToast();
   const [media, setMedia] = useState<MediaAsset[]>([]);
   const [uploadingBg, setUploadingBg] = useState(false);
+  const [uploadingLoop, setUploadingLoop] = useState(false);
   const [stageMsg, setStageMsg] = useState(state.stageAlert.message || '');
   const [stageUrgent, setStageUrgent] = useState(state.stageAlert.urgent || false);
   const uploadRef = useRef<HTMLInputElement | null>(null);
+  const loopUploadRef = useRef<HTMLInputElement | null>(null);
 
   const stageStyle: StageDisplayStyle = {
     ...DEFAULT_STAGE_STYLE,
@@ -59,7 +64,7 @@ export const StageDisplayPage: React.FC<StageDisplayPageProps> = ({
     setHeaderDraft(stageStyle.headerTitle);
   }, [stageStyle.headerTitle]);
 
-  useEffect(() => {
+  const loadMedia = () => {
     apiJson<MediaAsset[]>('/api/media')
       .then((rows) => {
         if (Array.isArray(rows)) {
@@ -67,10 +72,46 @@ export const StageDisplayPage: React.FC<StageDisplayPageProps> = ({
         }
       })
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadMedia();
     return () => {
       if (headerTimerRef.current) window.clearTimeout(headerTimerRef.current);
     };
   }, []);
+
+  useLibrarySync(['media'], () => {
+    loadMedia();
+  });
+
+  const videoAssets = media.filter(
+    (m) => m.category === 'video' || /\.(mp4|webm|mov)(\?.*)?$/i.test(m.fileUrl)
+  );
+
+  const handleUploadLoopVideo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingLoop(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('category', 'video');
+      fd.append('folder', 'TV Loop Videos');
+      const asset = await apiUpload<MediaAsset>('/api/media/upload', fd);
+      setMedia((prev) => [asset, ...prev]);
+      await updateStageStyle({
+        mode: 'video-loop',
+        loopVideoUrl: asset.fileUrl,
+      });
+      pushToast({ type: 'success', message: `Now looping "${asset.name}" full-screen on Church TV.` });
+    } catch (err: unknown) {
+      pushToast({ type: 'error', message: err instanceof Error ? err.message : 'Video upload failed.' });
+    } finally {
+      setUploadingLoop(false);
+      e.target.value = '';
+    }
+  };
 
   const updateStageStyle = async (patch: Partial<StageDisplayStyle>) => {
     await apiJson('/api/settings', {
@@ -155,13 +196,14 @@ export const StageDisplayPage: React.FC<StageDisplayPageProps> = ({
             <div className="font-semibold text-studio-ink flex items-center gap-1.5">
               <Layers className="w-4 h-4 text-studio-accent" /> 1. Display Mode
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {(
                 [
                   { id: 'stanza-4', label: '4-Line Stanza', desc: 'Synced full 4-line lyrics' },
-                  { id: 'flow-2x2', label: '2+2 Flow', desc: '2 live + 2 upcoming lines' },
+                  { id: 'flow-2x2', label: '2+2 Flow', desc: 'Smooth morph 2+2 lyrics' },
                   { id: 'scripture', label: 'Scripture Full', desc: 'Project Bible verses fullscreen' },
                   { id: 'slides', label: 'PPT Slides', desc: 'Synced preaching slides' },
+                  { id: 'video-loop', label: 'Loop Video', desc: 'Clean full-screen video loop' },
                   { id: 'speaker', label: 'Pastor Mode', desc: 'Scripture, timer & slide focus' },
                 ] as Array<{ id: StageDisplayMode; label: string; desc: string }>
               ).map((m) => (
@@ -185,6 +227,103 @@ export const StageDisplayPage: React.FC<StageDisplayPageProps> = ({
                 </button>
               ))}
             </div>
+
+            {stageStyle.mode === 'video-loop' && (
+              <div className="mt-2 pt-3 border-t border-studio space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-studio-ink">
+                    <Film className="w-3.5 h-3.5 text-studio-accent" /> Full-Screen TV Loop Video
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => loopUploadRef.current?.click()}
+                      disabled={uploadingLoop}
+                      className="btn-primary inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      <Upload className="w-3 h-3" />
+                      {uploadingLoop ? 'Uploading...' : 'Upload Video'}
+                    </button>
+                    <input
+                      ref={loopUploadRef}
+                      type="file"
+                      accept="video/mp4,video/webm,video/quicktime"
+                      className="hidden"
+                      onChange={handleUploadLoopVideo}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={
+                      stageStyle.loopVideoUrl ||
+                      state.videoLoop?.fileUrl ||
+                      '/media/files/thanksgiving-live-loop-1080p60.mp4'
+                    }
+                    onChange={(e) => void updateStageStyle({ loopVideoUrl: e.target.value })}
+                    className="studio-input flex-1 min-w-[180px] px-2.5 py-1.5 rounded text-xs"
+                  >
+                    <option value="/media/files/thanksgiving-live-loop-1080p60.mp4">
+                      Thanksgiving 2026 Live Loop (1080p60)
+                    </option>
+                    {videoAssets
+                      .filter((v) => v.fileUrl !== '/media/files/thanksgiving-live-loop-1080p60.mp4')
+                      .map((v) => (
+                        <option key={v.id} value={v.fileUrl}>
+                          {v.name}
+                        </option>
+                      ))}
+                  </select>
+
+                  <button
+                    onClick={() =>
+                      void updateStageStyle({
+                        loopVideoFit: stageStyle.loopVideoFit === 'contain' ? 'cover' : 'contain',
+                      })
+                    }
+                    className="btn-surface px-2.5 py-1.5 rounded text-[11px] cursor-pointer"
+                    title="Toggle between Fill Screen and Fit Whole Video"
+                  >
+                    {stageStyle.loopVideoFit === 'contain' ? 'Fit Whole' : 'Fill Screen'}
+                  </button>
+
+                  <button
+                    onClick={() =>
+                      void updateStageStyle({
+                        loopVideoMuted: stageStyle.loopVideoMuted === false ? true : false,
+                      })
+                    }
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-[11px] font-semibold cursor-pointer ${
+                      stageStyle.loopVideoMuted === false
+                        ? 'bg-emerald-700/80 text-white'
+                        : 'btn-surface'
+                    }`}
+                  >
+                    {stageStyle.loopVideoMuted === false ? (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5" /> Sound ON
+                      </>
+                    ) : (
+                      <>
+                        <VolumeX className="w-3.5 h-3.5" /> Muted
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {state.videoLoop?.fileUrl &&
+                  state.videoLoop.fileUrl !== stageStyle.loopVideoUrl && (
+                    <button
+                      onClick={() =>
+                        void updateStageStyle({ loopVideoUrl: state.videoLoop.fileUrl })
+                      }
+                      className="text-[11px] text-studio-accent hover:underline cursor-pointer"
+                    >
+                      Use current Media &amp; Video loop ({state.videoLoop.title || 'Active Video'})
+                    </button>
+                  )}
+              </div>
+            )}
 
             {stageStyle.mode === 'slides' && (
               <div className="mt-2 pt-3 border-t border-studio flex flex-wrap items-center justify-between gap-2">

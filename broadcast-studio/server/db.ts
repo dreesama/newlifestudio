@@ -304,6 +304,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     backgroundCamSlot: '1',
     backgroundOpacity: 38,
     backgroundBlur: 3,
+    loopVideoUrl: '/media/files/thanksgiving-live-loop-1080p60.mp4',
+    loopVideoMuted: true,
+    loopVideoFit: 'cover',
   },
   programBackdropStyle: {
     type: 'live-matte',
