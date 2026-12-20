@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { io } from 'socket.io-client';
 import type { CameraChannelState } from '../../shared/types';
 import { buildCameraTransform } from '../lib/cameraTransform';
+import { subscribeCameraStream } from '../lib/webrtcCameraPool';
 
 interface WebRtcCameraViewProps {
   slot: '1' | '2' | '3';
@@ -17,8 +17,8 @@ interface WebRtcCameraViewProps {
 
 /**
  * Hardware-decoded LAN WebRTC Camera Viewer (1080p 30/60fps, ~30ms latency)
- * with built-in lightweight offline Pastor Auto-Tracker (follows speaker movement smoothly
- * inside cropped Split / PiP / Zoomed frames using <1% CPU).
+ * backed by the shared hot-standby WebRTC Camera Pool — 0ms instant camera switching
+ * with zero blurry ramp-up and built-in lightweight offline Pastor Auto-Tracker.
  */
 export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
   slot,
@@ -35,203 +35,22 @@ export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
   const [trackPos, setTrackPos] = useState<{ x: number; y: number }>({ x: 50, y: 34 });
 
   useEffect(() => {
-    let pc: RTCPeerConnection | null = null;
-    let activeBroadcasterId: string | null = null;
-    let pendingCandidates: RTCIceCandidateInit[] = [];
-    let disconnectTimer: number | null = null;
-    let handshakeStartedAt = 0;
-    let isConnected = false;
-
-    const sock = io({
-      query: { role: 'camera-viewer' },
-      transports: ['websocket', 'polling'],
-      reconnection: true,
-      reconnectionDelay: 1000,
-      reconnectionDelayMax: 5000,
-    });
-
-    const clearDisconnectTimer = () => {
-      if (disconnectTimer !== null) {
-        window.clearTimeout(disconnectTimer);
-        disconnectTimer = null;
-      }
-    };
-
-    const closePc = () => {
-      clearDisconnectTimer();
-      pendingCandidates = [];
-      handshakeStartedAt = 0;
-      isConnected = false;
-      if (pc) {
-        try {
-          pc.ontrack = null;
-          pc.onicecandidate = null;
-          pc.onconnectionstatechange = null;
-          pc.oniceconnectionstatechange = null;
-          pc.close();
-        } catch {}
-        pc = null;
-      }
-      setConnected(false);
-    };
-
-    const requestWatch = () => {
-      if (!sock.connected) return;
-      handshakeStartedAt = Date.now();
-      sock.emit('webrtc:watch', { slot });
-    };
-
-    const scheduleReconnect = (delayMs = 1000) => {
-      closePc();
-      clearDisconnectTimer();
-      disconnectTimer = window.setTimeout(() => {
-        disconnectTimer = null;
-        if (!pc && sock.connected) {
-          requestWatch();
+    const unsub = subscribeCameraStream(slot, ({ stream, connected: isLive }) => {
+      setConnected(isLive);
+      const v = videoRef.current;
+      if (!v) return;
+      if (stream) {
+        if (v.srcObject !== stream) {
+          v.srcObject = stream;
         }
-      }, delayMs);
-    };
-
-    sock.on('connect', () => {
-      if (!pc || !isConnected) {
-        requestWatch();
+        if (v.paused) {
+          v.play().catch(() => {});
+        }
+      } else if (v.srcObject) {
+        v.srcObject = null;
       }
     });
-
-    sock.on('webrtc:broadcasterReady', ({ slot: readySlot }: { slot: string }) => {
-      if (readySlot !== slot) return;
-      const healthy =
-        isConnected &&
-        pc &&
-        (pc.connectionState === 'connected' ||
-          pc.iceConnectionState === 'connected' ||
-          pc.iceConnectionState === 'completed');
-      if (!healthy) {
-        closePc();
-        requestWatch();
-      }
-    });
-
-    sock.on(
-      'webrtc:offer',
-      async ({ from, slot: offerSlot, sdp }: { from: string; slot: string; sdp: RTCSessionDescriptionInit }) => {
-        if (offerSlot !== slot) return;
-        closePc();
-        activeBroadcasterId = from;
-
-        pc = new RTCPeerConnection({ iceServers: [] });
-
-        pc.ontrack = (ev) => {
-          clearDisconnectTimer();
-          isConnected = true;
-          const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
-          if (videoRef.current) {
-            videoRef.current.srcObject = remoteStream;
-            videoRef.current.play().catch(() => {});
-          }
-          setConnected(true);
-        };
-
-        pc.onicecandidate = (ev) => {
-          if (ev.candidate && activeBroadcasterId) {
-            sock.emit('webrtc:ice', {
-              to: activeBroadcasterId,
-              slot,
-              candidate: ev.candidate,
-            });
-          }
-        };
-
-        pc.onconnectionstatechange = () => {
-          if (!pc) return;
-          const cs = pc.connectionState;
-          const ics = pc.iceConnectionState;
-          if (cs === 'connected' || ics === 'connected' || ics === 'completed') {
-            clearDisconnectTimer();
-            isConnected = true;
-            setConnected(true);
-            return;
-          }
-          if (cs === 'failed' || cs === 'closed' || ics === 'failed' || ics === 'closed') {
-            scheduleReconnect(800);
-            return;
-          }
-          if (cs === 'disconnected' || ics === 'disconnected') {
-            if (disconnectTimer === null) {
-              disconnectTimer = window.setTimeout(() => {
-                disconnectTimer = null;
-                if (
-                  pc &&
-                  (pc.connectionState === 'disconnected' ||
-                    pc.connectionState === 'failed' ||
-                    pc.iceConnectionState === 'disconnected' ||
-                    pc.iceConnectionState === 'failed')
-                ) {
-                  scheduleReconnect(400);
-                }
-              }, 3500);
-            }
-          }
-        };
-        pc.oniceconnectionstatechange = pc.onconnectionstatechange;
-
-        try {
-          handshakeStartedAt = Date.now();
-          await pc.setRemoteDescription(new RTCSessionDescription(sdp));
-          if (pendingCandidates.length > 0) {
-            const queued = pendingCandidates;
-            pendingCandidates = [];
-            for (const cand of queued) {
-              try {
-                await pc.addIceCandidate(new RTCIceCandidate(cand));
-              } catch {}
-            }
-          }
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          sock.emit('webrtc:answer', {
-            to: from,
-            slot,
-            sdp: pc.localDescription,
-          });
-        } catch {
-          closePc();
-        }
-      }
-    );
-
-    sock.on(
-      'webrtc:ice',
-      async ({ from, slot: iceSlot, candidate }: { from: string; slot: string; candidate: RTCIceCandidateInit }) => {
-        if (iceSlot !== slot || !pc || !candidate || (activeBroadcasterId && from !== activeBroadcasterId)) return;
-        if (!pc.remoteDescription) {
-          pendingCandidates.push(candidate);
-          return;
-        }
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(candidate));
-        } catch {
-          // ignore
-        }
-      }
-    );
-
-    const retryTimer = window.setInterval(() => {
-      if (!sock.connected) return;
-      if (!pc) {
-        requestWatch();
-      } else if (!isConnected && handshakeStartedAt > 0 && Date.now() - handshakeStartedAt > 8000) {
-        scheduleReconnect(200);
-      }
-    }, 3000);
-
-    return () => {
-      window.clearInterval(retryTimer);
-      clearDisconnectTimer();
-      sock.emit('webrtc:unwatch', { slot });
-      closePc();
-      sock.disconnect();
-    };
+    return unsub;
   }, [slot]);
 
   // Lightweight Offline Pastor Auto-Tracker (follows speaker smoothly inside Split / PiP / Zoom frames)

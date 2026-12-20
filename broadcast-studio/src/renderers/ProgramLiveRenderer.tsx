@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React from 'react';
 import type { AppSettings, BroadcastState, ProgramLayoutMode } from '../../shared/types';
 import { useBroadcastConnection } from '../lib/socket';
 import { DoubleBufferedPdfLive } from '../components/DoubleBufferedPdfLive';
@@ -296,24 +296,16 @@ export const ProgramCanvas: React.FC<ProgramCanvasProps> = ({
   const activeCamId = previewOverrides?.activeCamId ?? state.cameras.activeId;
   const accent = backdropCfg.accentColor || settings?.lowerThirdStyle?.accentColor || '#CFAF78';
 
-  // Gentle broadcast dissolve pulse when cutting between different cameras (Cam 1 <-> Cam 2 <-> Cam 3)
-  const [camFadePulse, setCamFadePulse] = useState(false);
-  const lastCamIdRef = useRef(activeCamId);
-  useEffect(() => {
-    if (lastCamIdRef.current !== activeCamId) {
-      lastCamIdRef.current = activeCamId;
-      setCamFadePulse(true);
-      const t = window.setTimeout(() => setCamFadePulse(false), 380);
-      return () => window.clearTimeout(t);
-    }
-  }, [activeCamId]);
-
   const isDualBand = layout === 'cam-split-worship' || layout === 'cam-pip-band';
-  const primaryCam = isDualBand
+  const primaryCamId: '1' | '2' | '3' = isDualBand
     ? activeCamId === '2'
-      ? state.cameras.channels['2']
-      : state.cameras.channels['1']
-    : state.cameras.channels[activeCamId];
+      ? '2'
+      : '1'
+    : activeCamId;
+  // Keep every configured camera slot mounted & hot-warmed in the shared WebRTC pool so cutting Cam 1 <-> Cam 2 <-> Cam 3 is 0ms instant with zero blurry ramp-up!
+  const hotCamSlots = (['1', '2', '3'] as const).filter(
+    (slotId) => slotId === primaryCamId || Boolean(state.cameras.channels[slotId]?.streamUrl?.trim())
+  );
   const bandCam = state.cameras.channels['3'];
   const pres = state.presentation;
 
@@ -390,7 +382,7 @@ export const ProgramCanvas: React.FC<ProgramCanvasProps> = ({
             transformOrigin: '0 0',
             transform: geo.camBox.transform,
             clipPath: geo.camBox.clipPath,
-            opacity: camFadePulse ? Math.min(geo.camBox.opacity, 0.35) : geo.camBox.opacity,
+            opacity: geo.camBox.opacity,
             zIndex: geo.camBox.zIndex,
             transition: stageTransition,
             willChange: 'transform, clip-path, opacity',
@@ -398,22 +390,41 @@ export const ProgramCanvas: React.FC<ProgramCanvasProps> = ({
             pointerEvents: geo.camBox.opacity > 0 ? 'auto' : 'none',
           }}
         >
-          <CameraBox
-            streamUrl={primaryCam?.streamUrl || ''}
-            name={primaryCam?.name || 'Pulpit Main'}
-            zoom={primaryCam?.zoom || 1}
-            panX={primaryCam?.panX || 0}
-            panY={primaryCam?.panY || 0}
-            glideMs={primaryCam?.glideMs ?? 850}
-            mirror={Boolean(primaryCam?.mirror)}
-            rotation={primaryCam?.rotation ?? 0}
-            cropXPercent={geo.camBox.cropXPercent}
-            autoTrack={
-              previewOverrides?.autoTrack !== undefined
-                ? previewOverrides.autoTrack
-                : Boolean(primaryCam?.autoTrack)
-            }
-          />
+          {hotCamSlots.map((slotId) => {
+            const ch = state.cameras.channels[slotId];
+            const isActiveSlot = slotId === primaryCamId;
+            return (
+              <div
+                key={`hot-cam-${slotId}`}
+                className="absolute inset-0 w-full h-full"
+                style={{
+                  opacity: isActiveSlot ? 1 : 0,
+                  zIndex: isActiveSlot ? 2 : 1,
+                  transition: useInstantCut ? 'none' : 'opacity 120ms ease-out',
+                  pointerEvents: isActiveSlot ? 'auto' : 'none',
+                }}
+              >
+                <CameraBox
+                  streamUrl={ch?.streamUrl || ''}
+                  name={ch?.name || `Camera ${slotId}`}
+                  zoom={ch?.zoom || 1}
+                  panX={ch?.panX || 0}
+                  panY={ch?.panY || 0}
+                  glideMs={ch?.glideMs ?? 850}
+                  mirror={Boolean(ch?.mirror)}
+                  rotation={ch?.rotation ?? 0}
+                  cropXPercent={geo.camBox.cropXPercent}
+                  autoTrack={
+                    isActiveSlot
+                      ? previewOverrides?.autoTrack !== undefined
+                        ? previewOverrides.autoTrack
+                        : Boolean(ch?.autoTrack)
+                      : false
+                  }
+                />
+              </div>
+            );
+          })}
         </div>
 
         {/* Slides Box — Fixed 1920x1080 layer animated purely on GPU (zero ResizeObserver or PDF redraw stutter!) */}
