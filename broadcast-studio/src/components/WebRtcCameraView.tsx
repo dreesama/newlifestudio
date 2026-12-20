@@ -37,16 +37,37 @@ export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
   useEffect(() => {
     let pc: RTCPeerConnection | null = null;
     let activeBroadcasterId: string | null = null;
+    let pendingCandidates: RTCIceCandidateInit[] = [];
+    let disconnectTimer: number | null = null;
+    let handshakeStartedAt = 0;
+    let isConnected = false;
 
     const sock = io({
       query: { role: 'camera-viewer' },
       transports: ['websocket', 'polling'],
       reconnection: true,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
     });
 
+    const clearDisconnectTimer = () => {
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+    };
+
     const closePc = () => {
+      clearDisconnectTimer();
+      pendingCandidates = [];
+      handshakeStartedAt = 0;
+      isConnected = false;
       if (pc) {
         try {
+          pc.ontrack = null;
+          pc.onicecandidate = null;
+          pc.onconnectionstatechange = null;
+          pc.oniceconnectionstatechange = null;
           pc.close();
         } catch {}
         pc = null;
@@ -55,13 +76,37 @@ export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
     };
 
     const requestWatch = () => {
+      if (!sock.connected) return;
+      handshakeStartedAt = Date.now();
       sock.emit('webrtc:watch', { slot });
     };
 
-    sock.on('connect', requestWatch);
+    const scheduleReconnect = (delayMs = 1000) => {
+      closePc();
+      clearDisconnectTimer();
+      disconnectTimer = window.setTimeout(() => {
+        disconnectTimer = null;
+        if (!pc && sock.connected) {
+          requestWatch();
+        }
+      }, delayMs);
+    };
+
+    sock.on('connect', () => {
+      if (!pc || !isConnected) {
+        requestWatch();
+      }
+    });
 
     sock.on('webrtc:broadcasterReady', ({ slot: readySlot }: { slot: string }) => {
-      if (readySlot === slot) {
+      if (readySlot !== slot) return;
+      const healthy =
+        isConnected &&
+        pc &&
+        (pc.connectionState === 'connected' ||
+          pc.iceConnectionState === 'connected' ||
+          pc.iceConnectionState === 'completed');
+      if (!healthy) {
         closePc();
         requestWatch();
       }
@@ -77,6 +122,8 @@ export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
         pc = new RTCPeerConnection({ iceServers: [] });
 
         pc.ontrack = (ev) => {
+          clearDisconnectTimer();
+          isConnected = true;
           const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
           if (videoRef.current) {
             videoRef.current.srcObject = remoteStream;
@@ -96,13 +143,50 @@ export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
         };
 
         pc.onconnectionstatechange = () => {
-          if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'disconnected')) {
-            setConnected(false);
+          if (!pc) return;
+          const cs = pc.connectionState;
+          const ics = pc.iceConnectionState;
+          if (cs === 'connected' || ics === 'connected' || ics === 'completed') {
+            clearDisconnectTimer();
+            isConnected = true;
+            setConnected(true);
+            return;
+          }
+          if (cs === 'failed' || cs === 'closed' || ics === 'failed' || ics === 'closed') {
+            scheduleReconnect(800);
+            return;
+          }
+          if (cs === 'disconnected' || ics === 'disconnected') {
+            if (disconnectTimer === null) {
+              disconnectTimer = window.setTimeout(() => {
+                disconnectTimer = null;
+                if (
+                  pc &&
+                  (pc.connectionState === 'disconnected' ||
+                    pc.connectionState === 'failed' ||
+                    pc.iceConnectionState === 'disconnected' ||
+                    pc.iceConnectionState === 'failed')
+                ) {
+                  scheduleReconnect(400);
+                }
+              }, 3500);
+            }
           }
         };
+        pc.oniceconnectionstatechange = pc.onconnectionstatechange;
 
         try {
+          handshakeStartedAt = Date.now();
           await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+          if (pendingCandidates.length > 0) {
+            const queued = pendingCandidates;
+            pendingCandidates = [];
+            for (const cand of queued) {
+              try {
+                await pc.addIceCandidate(new RTCIceCandidate(cand));
+              } catch {}
+            }
+          }
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           sock.emit('webrtc:answer', {
@@ -120,6 +204,10 @@ export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
       'webrtc:ice',
       async ({ from, slot: iceSlot, candidate }: { from: string; slot: string; candidate: RTCIceCandidateInit }) => {
         if (iceSlot !== slot || !pc || !candidate || (activeBroadcasterId && from !== activeBroadcasterId)) return;
+        if (!pc.remoteDescription) {
+          pendingCandidates.push(candidate);
+          return;
+        }
         try {
           await pc.addIceCandidate(new RTCIceCandidate(candidate));
         } catch {
@@ -129,13 +217,17 @@ export const WebRtcCameraView: React.FC<WebRtcCameraViewProps> = ({
     );
 
     const retryTimer = window.setInterval(() => {
-      if (!pc && sock.connected) {
+      if (!sock.connected) return;
+      if (!pc) {
         requestWatch();
+      } else if (!isConnected && handshakeStartedAt > 0 && Date.now() - handshakeStartedAt > 8000) {
+        scheduleReconnect(200);
       }
     }, 3000);
 
     return () => {
       window.clearInterval(retryTimer);
+      clearDisconnectTimer();
       sock.emit('webrtc:unwatch', { slot });
       closePc();
       sock.disconnect();
