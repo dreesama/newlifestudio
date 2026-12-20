@@ -466,7 +466,7 @@ const OperatorStudioInner: React.FC = () => {
           title={docksLocked ? 'Unlock Layout to resize sidebar' : 'Drag to resize sidebar (shrinks to icon rail)'}
         />
 
-        <main className="flex-1 min-w-0 overflow-y-auto bg-studio-app">
+        <main className="flex-1 min-w-0 overflow-y-auto studio-scroll bg-studio-app">
           {!state ? (
             <div className="h-full flex items-center justify-center text-sm text-studio-muted">
               Connecting...
@@ -506,7 +506,7 @@ const OperatorStudioInner: React.FC = () => {
                 )}
                 {activeTab === 'media' && <MediaLibraryPage state={state} emit={emit} />}
                 {activeTab === 'cameras' && <CamerasPage state={state} emit={emit} />}
-                {activeTab === 'reels' && <ReelsStudioPage state={state} />}
+                {activeTab === 'reels' && <ReelsStudioPage state={state} obsStatus={obsStatus} />}
                 {activeTab === 'obs' && (
                   <ObsControlPage obsStatus={obsStatus} settings={settings} />
                 )}

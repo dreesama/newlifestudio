@@ -24,11 +24,13 @@ import {
   Wand2,
 } from 'lucide-react';
 import QRCode from 'qrcode';
+import { io, type Socket } from 'socket.io-client';
 import type {
   AnalyzedMediaResult,
   BroadcastState,
   MediaAsset,
   NetworkInfo,
+  ObsStatus,
   ReelAudioPreset,
   ReelBrandingStyle,
   ReelCameraMode,
@@ -47,6 +49,18 @@ import { useToast } from '../components/ToastContext';
 
 interface ReelsStudioPageProps {
   state: BroadcastState;
+  obsStatus?: ObsStatus | null;
+}
+
+interface StudioRelaySlotInfo {
+  slot: '1' | '2' | '3';
+  connected: boolean;
+  mode?: 'webrtc' | 'mjpeg' | 'offline';
+  fps: number;
+  width: number;
+  height: number;
+  deviceName: string;
+  mjpegUrl: string;
 }
 
 type ReelsTab = 'create' | 'live-capture' | 'library';
@@ -124,7 +138,7 @@ interface TranscriptEntry {
   score: number;
 }
 
-export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
+export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state, obsStatus }) => {
   const { pushToast } = useToast();
   const [activeTab, setActiveTab] = useState<ReelsTab>('create');
   const [engineStatus, setEngineStatus] = useState<ReelEngineStatus | null>(null);
@@ -255,12 +269,15 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const logoUploadInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Live Capture (Camera + Focusrite Audio + Web Speech Wisdom Detector)
+  // Live Capture (Studio Camera / Local Camera + Focusrite Audio + Web Speech Wisdom Detector)
+  const [studioRelay, setStudioRelay] = useState<Record<'1' | '2' | '3', StudioRelaySlotInfo> | null>(null);
   const [videoInputs, setVideoInputs] = useState<MediaDeviceInfo[]>([]);
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([]);
   const [selectedVideoId, setSelectedVideoId] = useState<string>('');
   const [selectedAudioId, setSelectedAudioId] = useState<string>('');
+  const [scanningDevices, setScanningDevices] = useState(false);
   const [captureActive, setCaptureActive] = useState(false);
+  const [captureHasAudio, setCaptureHasAudio] = useState(false);
   const [recording, setRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [vuLevel, setVuLevel] = useState(0);
@@ -270,6 +287,10 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
 
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const captureAudioStreamRef = useRef<MediaStream | null>(null);
+  const studioSocketRef = useRef<Socket | null>(null);
+  const studioPcRef = useRef<RTCPeerConnection | null>(null);
+  const studioCanvasRafRef = useRef<number>(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const recStartMsRef = useRef<number>(0);
@@ -277,6 +298,93 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
   const rafRef = useRef<number>(0);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
   const lastAutoLoggedLyricRef = useRef<string>('');
+
+  const isSecureMediaContext =
+    typeof window !== 'undefined' &&
+    Boolean(window.isSecureContext && navigator.mediaDevices?.getUserMedia);
+
+  const httpsReelsUrl = useMemo(() => {
+    if (typeof window === 'undefined') return '';
+    const port = network?.httpsPort || 3443;
+    const host = window.location.hostname || network?.preferredLanIp || '127.0.0.1';
+    return `https://${host}:${port}/?tab=reels`;
+  }, [network?.httpsPort, network?.preferredLanIp]);
+
+  const connectedStudioSlots = useMemo(() => {
+    return (['1', '2', '3'] as const)
+      .map((slot) => {
+        const ch = state.cameras.channels[slot];
+        const relay = studioRelay?.[slot];
+        const connected = Boolean(relay?.connected || ch?.streamUrl?.trim());
+        return { slot, ch, relay, connected };
+      })
+      .filter((item) => item.connected);
+  }, [state.cameras.channels, studioRelay]);
+
+  const detectedFocusriteDevice = useMemo(
+    () =>
+      audioInputs.find((d) => /focusrite|scarlett/i.test(d.label)) ||
+      audioInputs.find((d) => /usb audio/i.test(d.label)) ||
+      null,
+    [audioInputs]
+  );
+
+  const detectedObsAudio = useMemo(() => {
+    if (!obsStatus?.connected || !obsStatus.audioInputs.length) return null;
+    return (
+      obsStatus.audioInputs.find((a) => /focusrite|scarlett|usb audio|mic|aux/i.test(a.inputName)) ||
+      obsStatus.audioInputs[0] ||
+      null
+    );
+  }, [obsStatus]);
+
+  const refreshCaptureDevices = async (requestPermission = false) => {
+    setScanningDevices(true);
+    try {
+      const relay = await apiJson<Record<'1' | '2' | '3', StudioRelaySlotInfo>>(
+        '/api/camera-stream/status'
+      ).catch(() => null);
+      if (relay) setStudioRelay(relay);
+
+      if (navigator.mediaDevices?.enumerateDevices) {
+        if (requestPermission && navigator.mediaDevices.getUserMedia) {
+          // Request audio permission first so Focusrite USB labels unlock even when no local webcam is attached
+          try {
+            const tempAud = await navigator.mediaDevices.getUserMedia({ audio: true });
+            tempAud.getTracks().forEach((t) => t.stop());
+          } catch {
+            // non-fatal
+          }
+          try {
+            const tempVid = await navigator.mediaDevices.getUserMedia({ video: true });
+            tempVid.getTracks().forEach((t) => t.stop());
+          } catch {
+            // non-fatal when only using Studio Phone Cameras
+          }
+        }
+
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        const vids = devs.filter((d) => d.kind === 'videoinput');
+        const auds = devs.filter((d) => d.kind === 'audioinput');
+        setVideoInputs(vids);
+        setAudioInputs(auds);
+
+        const focusrite =
+          auds.find((d) => /focusrite|scarlett/i.test(d.label)) ||
+          auds.find((d) => /usb audio/i.test(d.label));
+        if (focusrite) {
+          setSelectedAudioId((prev) => prev || focusrite.deviceId);
+        }
+
+        const obsVirtual = vids.find((d) => /obs virtual/i.test(d.label));
+        if (obsVirtual && !relay?.['1']?.connected && !relay?.['2']?.connected && !relay?.['3']?.connected) {
+          setSelectedVideoId((prev) => prev || obsVirtual.deviceId);
+        }
+      }
+    } finally {
+      setScanningDevices(false);
+    }
+  };
 
   const loadAll = async (refreshEngine = false) => {
     try {
@@ -310,23 +418,42 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
 
   useEffect(() => {
     void loadAll();
-    if (navigator.mediaDevices?.enumerateDevices) {
-      navigator.mediaDevices
-        .enumerateDevices()
-        .then((devs) => {
-          const vids = devs.filter((d) => d.kind === 'videoinput');
-          const auds = devs.filter((d) => d.kind === 'audioinput');
-          setVideoInputs(vids);
-          setAudioInputs(auds);
-          const focusrite = auds.find((d) => /focusrite|scarlett/i.test(d.label));
-          if (focusrite) setSelectedAudioId(focusrite.deviceId);
-        })
+    void refreshCaptureDevices(false);
+
+    const onDeviceChange = () => {
+      void refreshCaptureDevices(false);
+    };
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
+
+    const relayTimer = window.setInterval(() => {
+      apiJson<Record<'1' | '2' | '3', StudioRelaySlotInfo>>('/api/camera-stream/status')
+        .then(setStudioRelay)
         .catch(() => {});
-    }
+    }, 3000);
+
     return () => {
+      window.clearInterval(relayTimer);
+      navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
       stopLiveCapture();
     };
   }, []);
+
+  // Auto-select the live connected Studio Phone Camera when no video source is chosen yet
+  useEffect(() => {
+    if (selectedVideoId) return;
+    if (connectedStudioSlots.length > 0) {
+      const activeMatch = connectedStudioSlots.find((s) => s.slot === state.cameras.activeId);
+      setSelectedVideoId(`studio-cam:${(activeMatch || connectedStudioSlots[0]).slot}`);
+    }
+  }, [connectedStudioSlots, selectedVideoId, state.cameras.activeId]);
+
+  // Keep <video> srcObject attached reliably when capture becomes active
+  useEffect(() => {
+    if (captureActive && liveVideoRef.current && mediaStreamRef.current) {
+      liveVideoRef.current.srcObject = mediaStreamRef.current;
+      liveVideoRef.current.play().catch(() => {});
+    }
+  }, [captureActive, activeTab]);
 
   useEffect(() => {
     if (!recording) return;
@@ -356,10 +483,267 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
     return subtitles.find((c) => rel >= c.startSec && rel <= c.endSec)?.text || '';
   }, [subtitles, currentPlaySec, startSec]);
 
+  const acquireStudioCameraStream = (slot: '1' | '2' | '3'): Promise<MediaStream> => {
+    const ch = state.cameras.channels[slot];
+    const relay = studioRelay?.[slot];
+
+    const isMjpeg =
+      relay?.mode === 'mjpeg' ||
+      Boolean(
+        ch?.streamUrl &&
+          !ch.streamUrl.startsWith('webrtc://cam/') &&
+          !/\.(mp4|webm|mov|m3u8)(\?.*)?$/i.test(ch.streamUrl)
+      );
+
+    if (isMjpeg) {
+      const url = relay?.mjpegUrl || ch?.streamUrl;
+      return new Promise<MediaStream>((resolve, reject) => {
+        if (!url) {
+          reject(new Error(`Camera ${slot} has no stream URL.`));
+          return;
+        }
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        const canvas = document.createElement('canvas');
+        canvas.width = relay?.width || 1920;
+        canvas.height = relay?.height || 1080;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Could not initialize canvas capture context.'));
+          return;
+        }
+        let settled = false;
+        const draw = () => {
+          if (img.naturalWidth > 0) {
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          }
+          studioCanvasRafRef.current = requestAnimationFrame(draw);
+        };
+        img.onload = () => {
+          if (settled) return;
+          settled = true;
+          draw();
+          resolve(canvas.captureStream(30));
+        };
+        img.onerror = () => {
+          if (settled) return;
+          settled = true;
+          reject(new Error(`Could not load MJPEG camera feed for slot ${slot}.`));
+        };
+        img.src = url;
+      });
+    }
+
+    return new Promise<MediaStream>((resolve, reject) => {
+      let settled = false;
+      let activeBroadcasterId: string | null = null;
+      const timeout = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`Timed out waiting for Studio Camera ${slot} WebRTC feed.`));
+        }
+      }, 9000);
+
+      const sock = io({
+        query: { role: 'camera-viewer' },
+        transports: ['websocket', 'polling'],
+        reconnection: true,
+      });
+      studioSocketRef.current = sock;
+
+      const closePc = () => {
+        if (studioPcRef.current) {
+          try {
+            studioPcRef.current.close();
+          } catch {}
+          studioPcRef.current = null;
+        }
+      };
+
+      const requestWatch = () => {
+        sock.emit('webrtc:watch', { slot });
+      };
+
+      sock.on('connect', requestWatch);
+
+      sock.on('webrtc:broadcasterReady', ({ slot: readySlot }: { slot: string }) => {
+        if (readySlot === slot) {
+          closePc();
+          requestWatch();
+        }
+      });
+
+      sock.on(
+        'webrtc:offer',
+        async ({ from, slot: offerSlot, sdp }: { from: string; slot: string; sdp: RTCSessionDescriptionInit }) => {
+          if (offerSlot !== slot) return;
+          closePc();
+          activeBroadcasterId = from;
+
+          const pc = new RTCPeerConnection({ iceServers: [] });
+          studioPcRef.current = pc;
+
+          pc.ontrack = (ev) => {
+            const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
+            if (!settled) {
+              settled = true;
+              window.clearTimeout(timeout);
+              resolve(remoteStream);
+            }
+          };
+
+          pc.onicecandidate = (ev) => {
+            if (ev.candidate && activeBroadcasterId) {
+              sock.emit('webrtc:ice', {
+                to: activeBroadcasterId,
+                slot,
+                candidate: ev.candidate,
+              });
+            }
+          };
+
+          try {
+            await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            sock.emit('webrtc:answer', {
+              to: from,
+              slot,
+              sdp: pc.localDescription,
+            });
+          } catch (err) {
+            closePc();
+            if (!settled) {
+              settled = true;
+              window.clearTimeout(timeout);
+              reject(err instanceof Error ? err : new Error('WebRTC handshake failed.'));
+            }
+          }
+        }
+      );
+
+      sock.on(
+        'webrtc:ice',
+        async ({ from, slot: iceSlot, candidate }: { from: string; slot: string; candidate: RTCIceCandidateInit }) => {
+          const pc = studioPcRef.current;
+          if (iceSlot !== slot || !pc || !candidate || (activeBroadcasterId && from !== activeBroadcasterId)) return;
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          } catch {
+            // ignore
+          }
+        }
+      );
+    });
+  };
+
+  const attachVuMeter = (stream: MediaStream) => {
+    const audioTracks = stream.getAudioTracks();
+    setCaptureHasAudio(audioTracks.length > 0);
+    if (audioTracks.length === 0) {
+      setVuLevel(0);
+      return;
+    }
+    const ctx = new AudioContext();
+    audioCtxRef.current = ctx;
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    src.connect(analyser);
+    const buf = new Uint8Array(analyser.frequencyBinCount);
+    const tickVu = () => {
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      setVuLevel(Math.min(100, Math.round(Math.sqrt(sum / buf.length) * 280)));
+      rafRef.current = requestAnimationFrame(tickVu);
+    };
+    tickVu();
+  };
+
   const startLiveCapture = async () => {
     stopLiveCapture();
+
+    // PATH A: Capture directly from a Connected Studio Camera (Phone Cam 1/2/3) + Focusrite Audio
+    if (selectedVideoId.startsWith('studio-cam:')) {
+      const slot = selectedVideoId.replace('studio-cam:', '') as '1' | '2' | '3';
+      try {
+        const videoStream = await acquireStudioCameraStream(slot);
+        let audioTracks: MediaStreamTrack[] = [];
+        let audioWarning = '';
+
+        if (navigator.mediaDevices?.getUserMedia) {
+          try {
+            const audStream = await navigator.mediaDevices.getUserMedia({
+              audio: selectedAudioId
+                ? {
+                    deviceId: { exact: selectedAudioId },
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                    sampleRate: 48000,
+                  }
+                : {
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                    sampleRate: 48000,
+                  },
+            });
+            captureAudioStreamRef.current = audStream;
+            audioTracks = audStream.getAudioTracks();
+            void refreshCaptureDevices(false);
+          } catch (audErr) {
+            audioWarning =
+              audErr instanceof Error
+                ? `Audio input unavailable (${audErr.message}).`
+                : 'Audio input unavailable.';
+          }
+        } else {
+          audioWarning =
+            'Open HTTPS (:3443) to unlock Focusrite USB audio capture in this browser.';
+        }
+
+        const combined = new MediaStream([...videoStream.getVideoTracks(), ...audioTracks]);
+        mediaStreamRef.current = combined;
+        setCaptureActive(true);
+        if (liveVideoRef.current) {
+          liveVideoRef.current.srcObject = combined;
+          liveVideoRef.current.play().catch(() => {});
+        }
+        attachVuMeter(combined);
+
+        const camName = state.cameras.channels[slot]?.name || `Camera ${slot}`;
+        if (audioTracks.length > 0) {
+          pushToast({
+            type: 'success',
+            message: `${camName} + ${audioTracks[0].label || 'Focusrite audio'} connected!`,
+          });
+        } else {
+          pushToast({
+            type: 'warn',
+            message: `${camName} video connected (no browser audio). ${audioWarning}`,
+          });
+        }
+      } catch (err: unknown) {
+        stopLiveCapture();
+        pushToast({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Could not connect Studio Camera feed.',
+        });
+      }
+      return;
+    }
+
+    // PATH B: Local USB Camera / OBS Virtual Camera + Focusrite Audio
     if (!navigator.mediaDevices?.getUserMedia) {
-      pushToast({ type: 'error', message: 'Camera/Focusrite capture requires localhost or HTTPS.' });
+      pushToast({
+        type: 'error',
+        message: 'Local camera & Focusrite capture requires HTTPS (:3443) or localhost. Click "Open HTTPS (:3443)" above.',
+      });
       return;
     }
     try {
@@ -379,30 +763,13 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
       });
       mediaStreamRef.current = stream;
       setCaptureActive(true);
-      if (liveVideoRef.current) liveVideoRef.current.srcObject = stream;
+      if (liveVideoRef.current) {
+        liveVideoRef.current.srcObject = stream;
+        liveVideoRef.current.play().catch(() => {});
+      }
 
-      const devs = await navigator.mediaDevices.enumerateDevices();
-      setVideoInputs(devs.filter((d) => d.kind === 'videoinput'));
-      setAudioInputs(devs.filter((d) => d.kind === 'audioinput'));
-
-      const ctx = new AudioContext();
-      audioCtxRef.current = ctx;
-      const src = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      src.connect(analyser);
-      const buf = new Uint8Array(analyser.frequencyBinCount);
-      const tickVu = () => {
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
-        }
-        setVuLevel(Math.min(100, Math.round(Math.sqrt(sum / buf.length) * 280)));
-        rafRef.current = requestAnimationFrame(tickVu);
-      };
-      tickVu();
+      await refreshCaptureDevices(false);
+      attachVuMeter(stream);
       pushToast({ type: 'success', message: 'Camera & Focusrite input connected.' });
     } catch (err: unknown) {
       pushToast({
@@ -496,13 +863,32 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
       recorderRef.current.stop();
     }
     cancelAnimationFrame(rafRef.current);
+    cancelAnimationFrame(studioCanvasRafRef.current);
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
+    if (studioPcRef.current) {
+      try {
+        studioPcRef.current.close();
+      } catch {}
+      studioPcRef.current = null;
+    }
+    if (studioSocketRef.current) {
+      try {
+        studioSocketRef.current.disconnect();
+      } catch {}
+      studioSocketRef.current = null;
+    }
+    captureAudioStreamRef.current?.getTracks().forEach((t) => t.stop());
+    captureAudioStreamRef.current = null;
     mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
     mediaStreamRef.current = null;
+    if (liveVideoRef.current) {
+      liveVideoRef.current.srcObject = null;
+    }
     setCaptureActive(false);
+    setCaptureHasAudio(false);
     setRecording(false);
     setVuLevel(0);
   };
@@ -519,13 +905,15 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
     }
 
     recordedChunksRef.current = [];
-    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-      ? 'video/webm;codecs=vp9,opus'
-      : 'video/webm';
+    const hasAudio = mediaStreamRef.current.getAudioTracks().length > 0;
+    const preferredTypes = hasAudio
+      ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+      : ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+    const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || 'video/webm';
     const mr = new MediaRecorder(mediaStreamRef.current, {
       mimeType,
       videoBitsPerSecond: 6_000_000,
-      audioBitsPerSecond: 192_000,
+      ...(hasAudio ? { audioBitsPerSecond: 192_000 } : {}),
     });
     mr.ondataavailable = (ev) => {
       if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
@@ -2199,7 +2587,17 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
                 <h2 className="font-semibold text-studio-ink flex items-center gap-1.5">
                   <Camera className="w-4 h-4 text-studio-accent" /> Direct Camera + Focusrite Recording
                 </h2>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshCaptureDevices(true)}
+                    disabled={scanningDevices}
+                    className="btn-surface inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-[11px] cursor-pointer disabled:opacity-50"
+                    title="Scan for connected Studio Cameras, OBS Virtual Cam & Focusrite USB Audio"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${scanningDevices ? 'animate-spin' : ''}`} />
+                    {scanningDevices ? 'Scanning...' : 'Scan Devices'}
+                  </button>
                   {!captureActive ? (
                     <button onClick={startLiveCapture} className="btn-primary px-3.5 py-1.5 rounded cursor-pointer">
                       Connect Camera &amp; Focusrite
@@ -2230,20 +2628,88 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
                 </div>
               </div>
 
+              {/* Auto-Detected Studio Hardware Status */}
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                {connectedStudioSlots.length > 0 ? (
+                  connectedStudioSlots.map(({ slot, ch, relay }) => (
+                    <span
+                      key={slot}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-700/50 text-emerald-300"
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                      Studio Cam: {ch.name}
+                      {relay?.connected ? ` (${relay.height || 1080}p${relay.fps})` : ''}
+                    </span>
+                  ))
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-studio-app border border-studio text-studio-muted">
+                    No Phone Studio Camera online
+                  </span>
+                )}
+
+                {detectedFocusriteDevice ? (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-950/40 border border-emerald-700/50 text-emerald-300">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    Audio: {detectedFocusriteDevice.label}
+                  </span>
+                ) : detectedObsAudio ? (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-sky-950/40 border border-sky-700/50 text-sky-200">
+                    OBS Audio Active: {detectedObsAudio.inputName}
+                  </span>
+                ) : null}
+              </div>
+
+              {/* Actionable HTTPS Notice when opened on http://LAN_IP:3000 */}
+              {!isSecureMediaContext && (
+                <div className="p-2.5 rounded-lg bg-amber-950/35 border border-amber-700/50 text-amber-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-semibold text-amber-100">
+                        Browser blocked USB Focusrite / local cameras on HTTP
+                      </div>
+                      <div className="text-amber-200/80 mt-0.5">
+                        Chrome hides Focusrite Scarlett USB &amp; local capture devices on <code>http://</code> LAN links. Connected Studio Phone Cameras still work for video, or switch to HTTPS to capture Focusrite audio directly.
+                      </div>
+                    </div>
+                  </div>
+                  {httpsReelsUrl && (
+                    <a
+                      href={httpsReelsUrl}
+                      className="btn-primary px-3 py-1.5 rounded text-[11px] font-semibold shrink-0"
+                    >
+                      Open HTTPS (:{network?.httpsPort || 3443})
+                    </a>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block">
-                  <span className="text-[11px] text-studio-muted">Video Source (OBS Virtual Cam / Capture)</span>
+                  <span className="text-[11px] text-studio-muted">Video Source (Studio Cam / OBS Virtual Cam / USB)</span>
                   <select
                     value={selectedVideoId}
                     onChange={(e) => setSelectedVideoId(e.target.value)}
                     className="studio-input mt-1 w-full px-2.5 py-2 rounded"
                   >
-                    <option value="">Default System Camera</option>
-                    {videoInputs.map((d, i) => (
-                      <option key={d.deviceId} value={d.deviceId}>
-                        {d.label || `Camera ${i + 1}`}
-                      </option>
-                    ))}
+                    {connectedStudioSlots.length > 0 && (
+                      <optgroup label="Connected Studio Cameras (Live)">
+                        {connectedStudioSlots.map(({ slot, ch, relay }) => (
+                          <option key={`studio-cam:${slot}`} value={`studio-cam:${slot}`}>
+                            {ch.name} — {relay?.deviceName || `Cam ${slot}`}
+                            {relay?.connected ? ` (${relay.height || 1080}p${relay.fps} HD)` : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    <optgroup label="Local Cameras & OBS Virtual Cam">
+                      <option value="">Default System Camera</option>
+                      {videoInputs.map((d, i) => (
+                        <option key={d.deviceId} value={d.deviceId}>
+                          {d.label || `Camera ${i + 1}`}
+                        </option>
+                      ))}
+                    </optgroup>
                   </select>
                 </label>
 
@@ -2254,7 +2720,11 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
                     onChange={(e) => setSelectedAudioId(e.target.value)}
                     className="studio-input mt-1 w-full px-2.5 py-2 rounded"
                   >
-                    <option value="">Default Audio Input</option>
+                    <option value="">
+                      {detectedFocusriteDevice
+                        ? `Auto (${detectedFocusriteDevice.label})`
+                        : 'Default Audio Input'}
+                    </option>
                     {audioInputs.map((d, i) => (
                       <option key={d.deviceId} value={d.deviceId}>
                         {d.label || `Microphone / Interface ${i + 1}`}
@@ -2269,6 +2739,11 @@ export const ReelsStudioPage: React.FC<ReelsStudioPageProps> = ({ state }) => {
                 {recording && (
                   <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-[#e53935] text-white font-mono text-xs font-bold">
                     ● REC {formatClock(recordingSec)}
+                  </div>
+                )}
+                {captureActive && !captureHasAudio && (
+                  <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded bg-amber-950/90 border border-amber-600/60 text-amber-200 text-[10px]">
+                    Video Only — open HTTPS (:{network?.httpsPort || 3443}) to capture Focusrite audio
                   </div>
                 )}
               </div>

@@ -1,14 +1,17 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Copy,
   Edit3,
   EyeOff,
   ExternalLink,
   FileUp,
   Globe,
+  GripVertical,
   Loader2,
   MonitorOff,
   Plus,
@@ -86,9 +89,43 @@ const isSetlistSong = (song: Song) =>
   song.tags
     .split(',')
     .map((t) => t.trim().toLowerCase())
-    .includes('setlist');
+    .some((t) => t === 'setlist' || t.startsWith('setlist:'));
 
-export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit }) => {
+const getSetlistOrder = (song: Song): number => {
+  for (const part of song.tags.split(',')) {
+    const clean = part.trim().toLowerCase();
+    if (clean.startsWith('setlist:')) {
+      const n = Number(clean.slice('setlist:'.length));
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return Number.MAX_SAFE_INTEGER;
+};
+
+const buildTagsWithSetlistOrder = (tags: string, order: number | null): string => {
+  const others = tags
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => {
+      if (!t) return false;
+      const lower = t.toLowerCase();
+      return lower !== 'setlist' && !lower.startsWith('setlist:');
+    });
+  if (order === null) return others.join(', ');
+  return [...others, 'setlist', `setlist:${order}`].join(', ');
+};
+
+const hexToRgba = (hex: string, opacityPct: number): string => {
+  const clean = (hex || '#0e0e10').replace('#', '');
+  const a = Math.max(0, Math.min(1, opacityPct / 100));
+  if (clean.length !== 6) return `rgba(14, 14, 16, ${a})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${a})`;
+};
+
+export const LyricsPage: React.FC<LyricsPageProps> = memo(({ state, settings, emit }) => {
   const { pushToast } = useToast();
   const [songs, setSongs] = useState<Song[]>([]);
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'setlist'>('all');
@@ -122,8 +159,11 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
   const [deleteTarget, setDeleteTarget] = useState<Song | null>(null);
   const [showStylePanel, setShowStylePanel] = useState(false);
   const [draggingTxt, setDraggingTxt] = useState(false);
+  const [dragSetlistId, setDragSetlistId] = useState<number | null>(null);
+  const [dragOverSetlistId, setDragOverSetlistId] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const slideRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   const lsStyle = settings?.livestreamLyricsStyle ?? {
     fontFamily: 'Inter' as const,
@@ -169,19 +209,28 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
     void loadSongs(search);
   });
 
+  const setlistSongs = useMemo(() => {
+    return songs
+      .filter(isSetlistSong)
+      .slice()
+      .sort((a, b) => {
+        const diff = getSetlistOrder(a) - getSetlistOrder(b);
+        if (diff !== 0) return diff;
+        return a.title.localeCompare(b.title);
+      });
+  }, [songs]);
+
   const filteredSongs = useMemo(() => {
     if (libraryFilter === 'setlist') {
-      return songs.filter(isSetlistSong);
+      return setlistSongs;
     }
     return songs;
-  }, [songs, libraryFilter]);
+  }, [songs, setlistSongs, libraryFilter]);
 
   const selectedSong = useMemo(
     () => songs.find((s) => s.id === selectedSongId) || null,
     [songs, selectedSongId]
   );
-
-  const setlistSongs = useMemo(() => songs.filter(isSetlistSong), [songs]);
   const setlistIdx = useMemo(
     () => (selectedSong ? setlistSongs.findIndex((s) => s.id === selectedSong.id) : -1),
     [selectedSong, setlistSongs]
@@ -325,16 +374,63 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
     );
   };
 
+  const persistSetlistOrder = async (ordered: Song[]) => {
+    const tagById = new Map<number, string>();
+    const changed: Array<{ id: number; tags: string }> = [];
+    ordered.forEach((song, idx) => {
+      const nextTags = buildTagsWithSetlistOrder(song.tags, idx + 1);
+      tagById.set(song.id, nextTags);
+      if (nextTags !== song.tags) {
+        changed.push({ id: song.id, tags: nextTags });
+      }
+    });
+
+    setSongs((prev) =>
+      prev.map((s) => (tagById.has(s.id) ? { ...s, tags: tagById.get(s.id)! } : s))
+    );
+
+    if (changed.length === 0) return;
+    try {
+      await Promise.all(
+        changed.map((item) =>
+          apiJson<Song>(`/api/songs/${item.id}`, {
+            method: 'PUT',
+            body: JSON.stringify({ tags: item.tags }),
+          })
+        )
+      );
+    } catch {
+      pushToast({ type: 'error', message: 'Could not save setlist order.' });
+    }
+  };
+
+  const reorderSetlist = (fromId: number, toId: number) => {
+    if (fromId === toId) return;
+    const list = [...setlistSongs];
+    const fromIdx = list.findIndex((s) => s.id === fromId);
+    const toIdx = list.findIndex((s) => s.id === toId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, moved);
+    void persistSetlistOrder(list);
+  };
+
+  const nudgeSetlist = (songId: number, delta: -1 | 1, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const list = [...setlistSongs];
+    const idx = list.findIndex((s) => s.id === songId);
+    const targetIdx = idx + delta;
+    if (idx === -1 || targetIdx < 0 || targetIdx >= list.length) return;
+    const [moved] = list.splice(idx, 1);
+    list.splice(targetIdx, 0, moved);
+    void persistSetlistOrder(list);
+  };
+
   const toggleSetlistPin = async (song: Song, e: React.MouseEvent) => {
     e.stopPropagation();
-    const parts = song.tags
-      .split(',')
-      .map((t) => t.trim())
-      .filter(Boolean);
-    const has = parts.some((p) => p.toLowerCase() === 'setlist');
-    const nextTags = has
-      ? parts.filter((p) => p.toLowerCase() !== 'setlist').join(', ')
-      : [...parts, 'setlist'].join(', ');
+    const has = isSetlistSong(song);
+    const nextOrder = has ? null : setlistSongs.length + 1;
+    const nextTags = buildTagsWithSetlistOrder(song.tags, nextOrder);
     const updated = await apiJson<Song>(`/api/songs/${song.id}`, {
       method: 'PUT',
       body: JSON.stringify({ tags: nextTags }),
@@ -374,6 +470,10 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
   const stepLive = (delta: number) => {
     if (!selectedSong || livestreamSlides.length === 0) return;
     const isSameSongLive = state.lyrics.songId === selectedSong.id && state.lyrics.visible;
+    if (!isSameSongLive && previewSlideIdx === 0 && delta > 0) {
+      sendSlideLive(selectedSong, 0);
+      return;
+    }
     const baseIdx = isSameSongLive ? state.lyrics.livestreamSlideIndex : previewSlideIdx;
     const rawNext = baseIdx + delta;
 
@@ -399,8 +499,9 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
     sendSlideLive(selectedSong, nextIdx);
   };
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+  const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyHandlerRef.current = (e: KeyboardEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -411,14 +512,42 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
       ) {
         return;
       }
-      if (onlineOpen) return;
+      if (onlineOpen || deleteTarget !== null) return;
 
-      if (e.key === 'ArrowRight' || e.key === ' ') {
+      if (
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageDown' ||
+        e.key === ' '
+      ) {
         e.preventDefault();
         stepLive(1);
-      } else if (e.key === 'ArrowLeft') {
+      } else if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowUp' ||
+        e.key === 'PageUp'
+      ) {
         e.preventDefault();
         stepLive(-1);
+      } else if (e.key === 'Home') {
+        if (selectedSong && livestreamSlides.length > 0) {
+          e.preventDefault();
+          sendSlideLive(selectedSong, 0);
+        }
+      } else if (e.key === 'End') {
+        if (selectedSong && livestreamSlides.length > 0) {
+          e.preventDefault();
+          sendSlideLive(selectedSong, livestreamSlides.length - 1);
+        }
+      } else if (
+        e.key === 'Enter' &&
+        target?.tagName !== 'BUTTON' &&
+        target?.tagName !== 'A'
+      ) {
+        if (selectedSong && livestreamSlides.length > 0) {
+          e.preventDefault();
+          sendSlideLive(selectedSong, previewSlideIdx);
+        }
       } else if (e.key.toLowerCase() === 'b') {
         e.preventDefault();
         emit('broadcast:lyrics', { blank: !state.lyrics.blank });
@@ -426,10 +555,13 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
         e.preventDefault();
         emit('broadcast:lyricsClear');
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  };
+
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => keyHandlerRef.current(e);
+    window.addEventListener('keydown', listener);
+    return () => window.removeEventListener('keydown', listener);
+  }, []);
 
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
@@ -560,16 +692,29 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
   const isSelectedSongLive = Boolean(
     selectedSong && state.lyrics.visible && state.lyrics.songId === selectedSong.id
   );
+  const activeSlideIndex = isSelectedSongLive
+    ? state.lyrics.livestreamSlideIndex
+    : previewSlideIdx;
+
+  useEffect(() => {
+    if (centerMode !== 'cue') return;
+    slideRefs.current[activeSlideIndex]?.scrollIntoView({
+      block: 'nearest',
+      behavior: 'smooth',
+    });
+  }, [activeSlideIndex, selectedSongId, centerMode]);
 
   return (
     <div
       className="h-full flex flex-col relative"
       onDragOver={(e) => {
+        if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
         e.preventDefault();
         setDraggingTxt(true);
       }}
       onDragLeave={() => setDraggingTxt(false)}
       onDrop={(e) => {
+        if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
         e.preventDefault();
         setDraggingTxt(false);
         const file = e.dataTransfer.files?.[0];
@@ -859,23 +1004,72 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-white/6">
-            {filteredSongs.map((song) => {
+          <div className="flex-1 overflow-y-auto studio-scroll divide-y divide-white/6">
+            {libraryFilter === 'setlist' && filteredSongs.length > 1 && (
+              <div className="px-3.5 py-1.5 text-[10px] text-studio-muted bg-studio-app/60 flex items-center justify-between">
+                <span>Drag songs to arrange worship lineup</span>
+                <span className="font-mono">Flow order</span>
+              </div>
+            )}
+            {filteredSongs.map((song, songIdx) => {
               const selected = song.id === selectedSongId;
               const live = state.lyrics.visible && state.lyrics.songId === song.id;
               const pinned = isSetlistSong(song);
+              const isSetlistMode = libraryFilter === 'setlist';
+              const isDragOver = isSetlistMode && dragOverSetlistId === song.id && dragSetlistId !== song.id;
               return (
                 <div
                   key={song.id}
+                  draggable={isSetlistMode}
+                  onDragStart={(e) => {
+                    if (!isSetlistMode) return;
+                    setDragSetlistId(song.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', String(song.id));
+                  }}
+                  onDragOver={(e) => {
+                    if (!isSetlistMode || dragSetlistId === null) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverSetlistId !== song.id) setDragOverSetlistId(song.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverSetlistId === song.id) setDragOverSetlistId(null);
+                  }}
+                  onDrop={(e) => {
+                    if (!isSetlistMode || dragSetlistId === null) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    reorderSetlist(dragSetlistId, song.id);
+                    setDragSetlistId(null);
+                    setDragOverSetlistId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragSetlistId(null);
+                    setDragOverSetlistId(null);
+                  }}
                   onClick={() => {
                     setSelectedSongId(song.id);
                     setPreviewSlideIdx(0);
                   }}
-                  className={`px-3.5 py-2.5 cursor-pointer transition-colors flex items-center justify-between gap-2 ${
+                  className={`px-3 py-2.5 cursor-pointer flex items-center justify-between gap-2 select-none ${
                     selected ? 'bg-studio-surface' : 'hover:bg-white/3'
+                  } ${isDragOver ? 'border-t-2 border-t-amber-400 bg-white/5' : ''} ${
+                    dragSetlistId === song.id ? 'opacity-50' : ''
                   }`}
                   style={selected ? { boxShadow: 'inset 2px 0 0 var(--studio-accent)' } : undefined}
                 >
+                  {isSetlistMode && (
+                    <div
+                      className="flex items-center gap-1 shrink-0 text-studio-muted cursor-grab active:cursor-grabbing"
+                      title="Drag to reorder lineup"
+                    >
+                      <GripVertical className="w-3.5 h-3.5 opacity-60" />
+                      <span className="w-4 text-center text-[10px] font-mono font-semibold text-studio-accent">
+                        {songIdx + 1}
+                      </span>
+                    </div>
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-medium text-studio-ink truncate">{song.title}</span>
@@ -889,15 +1083,39 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
                       {song.artist || 'Saved in database'}
                     </div>
                   </div>
-                  <button
-                    onClick={(e) => toggleSetlistPin(song, e)}
-                    className={`p-1 rounded cursor-pointer shrink-0 ${
-                      pinned ? 'text-amber-400' : 'text-zinc-600 hover:text-zinc-300'
-                    }`}
-                    title={pinned ? 'Remove from Worship Setlist' : 'Pin to Worship Setlist'}
-                  >
-                    <Star className={`w-3.5 h-3.5 ${pinned ? 'fill-amber-400' : ''}`} />
-                  </button>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    {isSetlistMode && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={songIdx === 0}
+                          onClick={(e) => nudgeSetlist(song.id, -1, e)}
+                          className="p-0.5 rounded text-studio-muted hover:text-studio-ink disabled:opacity-25 cursor-pointer"
+                          title="Move up in lineup"
+                        >
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={songIdx === filteredSongs.length - 1}
+                          onClick={(e) => nudgeSetlist(song.id, 1, e)}
+                          className="p-0.5 rounded text-studio-muted hover:text-studio-ink disabled:opacity-25 cursor-pointer"
+                          title="Move down in lineup"
+                        >
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      onClick={(e) => toggleSetlistPin(song, e)}
+                      className={`p-1 rounded cursor-pointer shrink-0 ${
+                        pinned ? 'text-amber-400' : 'text-zinc-600 hover:text-zinc-300'
+                      }`}
+                      title={pinned ? 'Remove from Worship Setlist' : 'Pin to Worship Setlist'}
+                    >
+                      <Star className={`w-3.5 h-3.5 ${pinned ? 'fill-amber-400' : ''}`} />
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -1094,13 +1312,16 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
                   </div>
                 )}
 
-                <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                <div className="flex-1 overflow-y-auto studio-scroll p-3 space-y-2">
                   {livestreamSlides.map((slide) => {
                     const isLiveSlide = isSelectedSongLive && state.lyrics.livestreamSlideIndex === slide.index;
                     const isPreview = previewSlideIdx === slide.index;
                     return (
                       <div
                         key={slide.index}
+                        ref={(el) => {
+                          slideRefs.current[slide.index] = el;
+                        }}
                         onClick={() => setPreviewSlideIdx(slide.index)}
                         onDoubleClick={() => sendSlideLive(selectedSong, slide.index)}
                         className={`p-3 rounded border cursor-pointer transition-colors ${
@@ -1207,11 +1428,66 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
             </div>
 
             <ScaledStageFrame className="rounded border border-studio" checkerboard>
-              <iframe
-                src="/lyrics/live"
-                title="Lyrics Live Mirror"
-                className="w-[1920px] h-[1080px] border-0"
-              />
+              <div
+                className={`w-[1920px] h-[1080px] flex flex-col justify-end pointer-events-none ${
+                  lsStyle.align === 'left'
+                    ? 'items-start text-left'
+                    : lsStyle.align === 'right'
+                      ? 'items-end text-right'
+                      : 'items-center text-center'
+                }`}
+                style={{
+                  paddingBottom: `${lsStyle.bottomMargin}px`,
+                  paddingLeft: lsStyle.backgroundStyle === 'bar' ? 0 : '96px',
+                  paddingRight: lsStyle.backgroundStyle === 'bar' ? 0 : '96px',
+                }}
+              >
+                {!state.emergencyBlank &&
+                  !state.graphicsHidden &&
+                  !state.lyrics.blank &&
+                  state.lyrics.visible &&
+                  state.lyrics.livestreamLines.length > 0 && (
+                    <div
+                      style={{
+                        backgroundColor:
+                          lsStyle.backgroundStyle === 'pill' || lsStyle.backgroundStyle === 'bar'
+                            ? hexToRgba(lsStyle.backgroundColor, lsStyle.backgroundOpacity)
+                            : 'transparent',
+                        borderRadius:
+                          lsStyle.backgroundStyle === 'bar' ? '0px' : `${lsStyle.borderRadius}px`,
+                        paddingLeft: `${lsStyle.paddingX}px`,
+                        paddingRight: `${lsStyle.paddingX}px`,
+                        paddingTop: `${lsStyle.paddingY}px`,
+                        paddingBottom: `${lsStyle.paddingY}px`,
+                        border:
+                          (lsStyle.backgroundStyle === 'pill' || lsStyle.backgroundStyle === 'bar') &&
+                          lsStyle.borderOpacity > 0
+                            ? `1px solid rgba(255, 255, 255, ${lsStyle.borderOpacity / 100})`
+                            : 'none',
+                        width: lsStyle.backgroundStyle === 'bar' ? '100%' : undefined,
+                        maxWidth: lsStyle.backgroundStyle === 'bar' ? '100%' : '88%',
+                      }}
+                    >
+                      {state.lyrics.livestreamLines.map((line, idx) => (
+                        <div
+                          key={idx}
+                          className={`leading-[1.3] ${lsStyle.uppercase ? 'uppercase tracking-wider' : 'tracking-tight'}`}
+                          style={{
+                            fontFamily: `"${lsStyle.fontFamily}", sans-serif`,
+                            fontSize: `${lsStyle.fontSize}px`,
+                            fontWeight: lsStyle.fontWeight || 700,
+                            color: lsStyle.textColor || '#FFFFFF',
+                            textShadow: lsStyle.textShadow
+                              ? '0 2px 14px rgba(0, 0, 0, 0.92), 0 1px 4px rgba(0, 0, 0, 0.9)'
+                              : 'none',
+                          }}
+                        >
+                          {line}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+              </div>
             </ScaledStageFrame>
           </div>
 
@@ -1259,7 +1535,7 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
           </div>
 
           <div className="mt-auto text-[11px] text-studio-muted pt-3 border-t border-studio">
-            Shortcuts: ← / → / Space (Slides) • B (Blank) • C (Clear)
+            Shortcuts: ↑ / ↓ / ← / → / Space (Slides) • Enter (Take Live) • B (Blank) • C (Clear)
           </div>
               </div>
             ),
@@ -1507,4 +1783,5 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
       />
     </div>
   );
-};
+});
+LyricsPage.displayName = 'LyricsPage';

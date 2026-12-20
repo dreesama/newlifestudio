@@ -98,7 +98,13 @@
   border-color: var(--studio-accent);
 }
 
-/* Calm Scrollbars */
+/* Calm Scrollbars & GPU-Isolated Smooth Scroll Containers */
+.studio-scroll {
+  contain: layout style paint;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  transform: translateZ(0);
+}
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

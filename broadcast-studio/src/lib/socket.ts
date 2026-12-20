@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import type {
   AppSettings,
@@ -323,14 +323,17 @@ export function useBroadcastConnection(role: 'operator' | 'renderer' = 'operator
     };
   }, [role]);
 
-  const emit = (event: string, payload?: unknown) => {
-    const socket = socketRef.current || getStudioSocket(role);
-    if (payload === undefined) {
-      socket.emit(event);
-    } else {
-      socket.emit(event, payload);
-    }
-  };
+  const emit = useCallback(
+    (event: string, payload?: unknown) => {
+      const socket = socketRef.current || getStudioSocket(role);
+      if (payload === undefined) {
+        socket.emit(event);
+      } else {
+        socket.emit(event, payload);
+      }
+    },
+    [role]
+  );
 
   return {
     socketConnected,

@@ -155,6 +155,43 @@ export const MobileRemoteRenderer: React.FC = () => {
     sendLyricSlide(activeSong, nextIdx);
   };
 
+  useEffect(() => {
+    if (tab !== 'lyrics') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        e.key === 'ArrowRight' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'PageDown' ||
+        e.key === ' '
+      ) {
+        e.preventDefault();
+        stepLyric(1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'PageUp') {
+        e.preventDefault();
+        stepLyric(-1);
+      } else if (e.key.toLowerCase() === 'b' && state) {
+        e.preventDefault();
+        emit('broadcast:lyrics', { blank: !state.lyrics.blank });
+      } else if (e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        emit('broadcast:lyricsClear');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   const takePresentationPage = (pres: Presentation, page: number) => {
     const safePage = Math.max(1, Math.min(pres.pageCount || 1, page));
     emit('broadcast:presentation', {
