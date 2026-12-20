@@ -30,6 +30,7 @@ import {
   stripChordsFromLyrics,
 } from '../../shared/lyricsParser';
 import { apiJson } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import { ScaledStageFrame } from '../components/ScaledStageFrame';
 import { ModularWorkspace } from '../components/ModularDock';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -163,6 +164,11 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
     void loadSongs('');
   }, []);
 
+  // Real-time multi-laptop sync: instantly reflect songs added, edited, or deleted on the other laptop
+  useLibrarySync(['songs'], () => {
+    void loadSongs(search);
+  });
+
   const filteredSongs = useMemo(() => {
     if (libraryFilter === 'setlist') {
       return songs.filter(isSetlistSong);
@@ -184,16 +190,20 @@ export const LyricsPage: React.FC<LyricsPageProps> = ({ state, settings, emit })
     setlistIdx >= 0 && setlistIdx + 1 < setlistSongs.length ? setlistSongs[setlistIdx + 1] : null;
   const prevSetlistSong = setlistIdx > 0 ? setlistSongs[setlistIdx - 1] : null;
 
-  // Hydrate EasyWorship editor fields whenever a different song is selected
+  const lastHydratedSongIdRef = useRef<number | null>(null);
+  // Hydrate editor fields whenever a different song is selected OR synced from the other laptop (when not mid-typing)
   useEffect(() => {
     if (!selectedSong) return;
+    const switchedSong = lastHydratedSongIdRef.current !== selectedSong.id;
+    if (!switchedSong && dirtyRef.current) return;
+    lastHydratedSongIdRef.current = selectedSong.id;
     dirtyRef.current = false;
     setEditTitle(selectedSong.title);
     setEditArtist(selectedSong.artist);
     setEditKey(selectedSong.keySignature);
     setEditRawText(sectionsToRawText(selectedSong.sections));
     setSaveState('idle');
-  }, [selectedSong?.id]);
+  }, [selectedSong?.id, selectedSong?.updatedAt]);
 
   // Live parsed sections from editor text when in Edit mode, or saved song sections in Cue mode
   const activeSections = useMemo(() => {

@@ -23,6 +23,7 @@ import type {
   SlideTweak,
 } from '../../shared/types';
 import { apiJson, apiUpload, formatBytes } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import { getPdfPageCountFromFile } from '../lib/pdfRenderer';
 import { PdfPageCanvas } from '../components/PdfPageCanvas';
 import { PptxSlideCanvas } from '../components/PptxSlideCanvas';
@@ -78,6 +79,21 @@ export const PresentationsPage: React.FC<PresentationsPageProps> = ({ state, emi
   }, []);
 
   const selected = presentations.find((p) => p.id === selectedId) || null;
+
+  useLibrarySync(['presentations'], () => {
+    void loadPresentations();
+    if (selected?.id) {
+      if (selected.format === 'pptx') {
+        apiJson<PptxSlideData[]>(`/api/presentations/${selected.id}/slides`)
+          .then(setPptxSlides)
+          .catch(() => {});
+      } else {
+        apiJson<Record<number, SlideTweak>>(`/api/presentations/${selected.id}/tweaks`)
+          .then(setTweaksMap)
+          .catch(() => {});
+      }
+    }
+  });
   const isPptx = selected?.format === 'pptx';
   const totalPages = isPptx
     ? Math.max(1, pptxSlides.length || selected?.pageCount || 1)

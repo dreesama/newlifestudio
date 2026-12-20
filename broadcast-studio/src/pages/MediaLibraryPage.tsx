@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import type { BroadcastState, MediaAsset, MediaCategory } from '../../shared/types';
 import { apiJson, apiUpload, formatBytes } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface MediaLibraryPageProps {
@@ -72,6 +73,10 @@ export const MediaLibraryPage: React.FC<MediaLibraryPageProps> = ({ state, emit 
   useEffect(() => {
     void loadAssets(category, search);
   }, [category]);
+
+  useLibrarySync(['media'], () => {
+    void loadAssets(category, search);
+  });
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

@@ -11,6 +11,7 @@ import { Server as SocketIOServer } from 'socket.io';
 import {
   addLog,
   addRundownSegment,
+  checkpointDatabase,
   clearReelHighlights,
   createDatabaseBackupFile,
   createGraphicTemplate,
@@ -44,6 +45,7 @@ import {
   getServiceById,
   getSlideTweaks,
   getSongById,
+  getSyncSnapshot,
   importScriptureVerses,
   listGraphicsTemplates,
   listMediaAssets,
@@ -54,6 +56,7 @@ import {
   listServices,
   listSongs,
   MEDIA_DIR,
+  mergeSyncSnapshot,
   PRESENTATIONS_DIR,
   REELS_DIR,
   reorderRundownSegments,
@@ -69,6 +72,7 @@ import {
   updateService,
   updateSong,
 } from './db.js';
+import type { LibraryEntity, PeerSyncStatus } from '../shared/types.js';
 import { seedInitialData } from './seed.js';
 import { BroadcastEngine } from './broadcastEngine.js';
 import { buildObsSceneCollectionJson, ObsService } from './obsService.js';
@@ -702,6 +706,181 @@ app.put('/api/settings', (req, res) => {
   res.json(merged);
 });
 
+// --- Real-Time Multi-Laptop Library Sync & Peer-to-Peer SQLite Merge ---
+let peerSyncInProgress = false;
+let peerSyncLastAt: string | null = null;
+let peerSyncLastOk: boolean | null = null;
+let peerSyncLastMessage = 'Ready';
+let peerPushTimer: NodeJS.Timeout | null = null;
+
+function normalizePeerBaseUrl(raw?: string): string {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  return `http://${s}`;
+}
+
+async function fetchJsonWithTimeout(url: string, init?: RequestInit, timeoutMs = 4500): Promise<any> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, { ...init, signal: ctrl.signal });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => '');
+      throw new Error(`HTTP ${resp.status}${txt ? `: ${txt.slice(0, 120)}` : ''}`);
+    }
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function summarizeSyncCounts(res: {
+  addedSongs: number;
+  updatedSongs: number;
+  deletedSongs: number;
+  addedGraphics: number;
+  updatedGraphics: number;
+  addedScriptures: number;
+  addedServices: number;
+  updatedServices: number;
+}): string {
+  const parts: string[] = [];
+  if (res.addedSongs) parts.push(`+${res.addedSongs} songs`);
+  if (res.updatedSongs) parts.push(`~${res.updatedSongs} songs updated`);
+  if (res.deletedSongs) parts.push(`-${res.deletedSongs} songs`);
+  if (res.addedGraphics || res.updatedGraphics) {
+    parts.push(`${res.addedGraphics + res.updatedGraphics} graphics`);
+  }
+  if (res.addedScriptures) parts.push(`+${res.addedScriptures} scriptures`);
+  if (res.addedServices || res.updatedServices) {
+    parts.push(`${res.addedServices + res.updatedServices} rundowns`);
+  }
+  return parts.length > 0 ? parts.join(', ') : 'Already up to date';
+}
+
+async function runTwoWayPeerSync(overridePeerUrl?: string, silent = false): Promise<{
+  ok: boolean;
+  message: string;
+  pulled?: ReturnType<typeof mergeSyncSnapshot>;
+  pushed?: ReturnType<typeof mergeSyncSnapshot>;
+}> {
+  const cfg = getAppSettings().peerSync;
+  const peerBase = normalizePeerBaseUrl(overridePeerUrl ?? cfg?.peerUrl);
+  if (!peerBase) {
+    return { ok: false, message: 'Enter the other laptop address (e.g. http://192.168.1.50:3000) first.' };
+  }
+  if (peerSyncInProgress) {
+    return { ok: true, message: 'Sync already in progress...' };
+  }
+  peerSyncInProgress = true;
+  try {
+    // 1. Pull snapshot from peer laptop & merge locally
+    const remoteSnap = await fetchJsonWithTimeout(`${peerBase}/api/sync/snapshot`);
+    const pulled = mergeSyncSnapshot(remoteSnap);
+    if (pulled.changed) {
+      io.emit('library:changed', { entity: 'all', action: 'peer-pull', ts: Date.now() });
+    }
+
+    // 2. Push our updated snapshot to peer laptop so BOTH laptops are 100% identical
+    const localSnap = getSyncSnapshot();
+    const pushed = await fetchJsonWithTimeout(`${peerBase}/api/sync/merge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(localSnap),
+    });
+
+    const msg = `Synced with ${peerBase} • Pulled: ${summarizeSyncCounts(pulled)} • Pushed: ${summarizeSyncCounts(pushed)}`;
+    peerSyncLastAt = new Date().toISOString();
+    peerSyncLastOk = true;
+    peerSyncLastMessage = msg;
+    if (!silent || pulled.changed || pushed?.changed) {
+      addLog('info', 'sync', msg);
+    }
+    return { ok: true, message: msg, pulled, pushed };
+  } catch (err: unknown) {
+    const errMsg = `Could not reach ${peerBase}: ${err instanceof Error ? err.message : String(err)}`;
+    peerSyncLastAt = new Date().toISOString();
+    peerSyncLastOk = false;
+    peerSyncLastMessage = errMsg;
+    if (!silent) addLog('warn', 'sync', errMsg);
+    return { ok: false, message: errMsg };
+  } finally {
+    peerSyncInProgress = false;
+  }
+}
+
+function schedulePeerPush() {
+  const cfg = getAppSettings().peerSync;
+  if (!cfg?.autoSync || !normalizePeerBaseUrl(cfg.peerUrl)) return;
+  if (peerPushTimer) clearTimeout(peerPushTimer);
+  peerPushTimer = setTimeout(() => {
+    void runTwoWayPeerSync(undefined, true);
+  }, 1200);
+}
+
+function notifyLibraryChanged(
+  entity: LibraryEntity,
+  action: string,
+  id?: number,
+  skipPeerPush = false
+) {
+  io.emit('library:changed', { entity, action, id, ts: Date.now() });
+  if (!skipPeerPush) {
+    schedulePeerPush();
+  }
+}
+
+// Background peer auto-sync polling loop (when Dual-Server Auto-Sync is enabled in Settings)
+let lastAutoPollAt = 0;
+setInterval(() => {
+  const cfg = getAppSettings().peerSync;
+  if (!cfg?.autoSync) return;
+  const peerBase = normalizePeerBaseUrl(cfg.peerUrl);
+  if (!peerBase) return;
+  const intervalMs = Math.max(5, Number(cfg.intervalSec || 10)) * 1000;
+  if (Date.now() - lastAutoPollAt < intervalMs) return;
+  lastAutoPollAt = Date.now();
+  void runTwoWayPeerSync(peerBase, true);
+}, 3000);
+
+app.get('/api/sync/snapshot', (_req, res) => {
+  res.json(getSyncSnapshot());
+});
+
+app.post('/api/sync/merge', (req, res) => {
+  try {
+    const merged = mergeSyncSnapshot(req.body || {});
+    if (merged.changed) {
+      notifyLibraryChanged('all', 'peer-merge', undefined, true);
+      addLog('info', 'sync', `Received peer sync: ${summarizeSyncCounts(merged)}`);
+    }
+    res.json(merged);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Sync merge failed' });
+  }
+});
+
+app.post('/api/sync/now', async (req, res) => {
+  const overrideUrl = typeof req.body?.peerUrl === 'string' ? req.body.peerUrl : undefined;
+  const result = await runTwoWayPeerSync(overrideUrl, false);
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+app.get('/api/sync/status', (_req, res) => {
+  const cfg = getAppSettings().peerSync || { peerUrl: '', autoSync: false, intervalSec: 10 };
+  const status: PeerSyncStatus = {
+    peerUrl: cfg.peerUrl || '',
+    autoSync: Boolean(cfg.autoSync),
+    intervalSec: Number(cfg.intervalSec || 10),
+    syncing: peerSyncInProgress,
+    lastSyncAt: peerSyncLastAt,
+    lastSyncOk: peerSyncLastOk,
+    lastSyncMessage: peerSyncLastMessage,
+  };
+  res.json(status);
+});
+
 // --- Songs / Lyrics ---
 app.get('/api/songs', (req, res) => {
   res.json(listSongs(String(req.query.q || '')));
@@ -727,6 +906,7 @@ app.post('/api/songs', (req, res) => {
     sections: Array.isArray(sections) ? sections : [],
   });
   addLog('info', 'lyrics', `Created song "${created.title}"`);
+  notifyLibraryChanged('songs', 'created', created.id);
   res.status(201).json(created);
 });
 
@@ -734,13 +914,16 @@ app.put('/api/songs/:id', (req, res) => {
   const updated = updateSong(Number(req.params.id), req.body);
   if (!updated) return res.status(404).json({ error: 'Song not found' });
   addLog('info', 'lyrics', `Updated song "${updated.title}"`);
+  notifyLibraryChanged('songs', 'updated', updated.id);
   res.json(updated);
 });
 
 app.delete('/api/songs/:id', (req, res) => {
-  const ok = deleteSong(Number(req.params.id));
+  const id = Number(req.params.id);
+  const ok = deleteSong(id);
   if (!ok) return res.status(404).json({ error: 'Song not found' });
-  addLog('warn', 'lyrics', `Deleted song #${req.params.id}`);
+  addLog('warn', 'lyrics', `Deleted song #${id}`);
+  notifyLibraryChanged('songs', 'deleted', id);
   res.json({ deleted: true });
 });
 
@@ -805,6 +988,7 @@ app.post('/api/presentations/upload', pdfUpload.single('file'), async (req, res)
       });
       savePptxSlidesBulk(pres.id, parsed.slides);
       addLog('info', 'presentations', `Imported editable PPTX "${pres.title}" (${parsed.slideCount} slides)`);
+      notifyLibraryChanged('presentations', 'created', pres.id);
       return res.status(201).json({ ...pres, slides: parsed.slides });
     }
 
@@ -818,6 +1002,7 @@ app.post('/api/presentations/upload', pdfUpload.single('file'), async (req, res)
       fileSize: req.file.size,
     });
     addLog('info', 'presentations', `Uploaded PDF presentation "${pres.title}"`);
+    notifyLibraryChanged('presentations', 'created', pres.id);
     res.status(201).json(pres);
   } catch (err: unknown) {
     res.status(400).json({
@@ -832,6 +1017,7 @@ app.put('/api/presentations/:id', (req, res) => {
     pageCount: req.body.pageCount !== undefined ? Number(req.body.pageCount) : undefined,
   });
   if (!updated) return res.status(404).json({ error: 'Presentation not found' });
+  notifyLibraryChanged('presentations', 'updated', updated.id);
   res.json(updated);
 });
 
@@ -873,6 +1059,7 @@ app.delete('/api/presentations/:id', (req, res) => {
     });
   }
   addLog('warn', 'presentations', `Deleted presentation "${existing.title}"`);
+  notifyLibraryChanged('presentations', 'deleted', existing.id);
   res.json({ deleted: true });
 });
 
@@ -905,6 +1092,7 @@ app.put('/api/presentations/:id/tweaks/:page', (req, res) => {
   ) {
     engine.updatePresentation({ tweak: saved });
   }
+  notifyLibraryChanged('presentations', 'updated', presentationId);
   res.json(saved);
 });
 
@@ -945,6 +1133,7 @@ app.put('/api/presentations/:id/slides/:page', (req, res) => {
   ) {
     engine.updatePresentation({ pptxSlide: saved });
   }
+  notifyLibraryChanged('presentations', 'updated', presentationId);
   res.json(saved);
 });
 
@@ -977,6 +1166,7 @@ app.post('/api/presentations/:id/slides', (req, res) => {
   };
   const all = [...existing, newSlide];
   savePptxSlidesBulk(presentationId, all);
+  notifyLibraryChanged('presentations', 'updated', presentationId);
   res.status(201).json({ slide: newSlide, slides: all });
 });
 
@@ -990,6 +1180,7 @@ app.delete('/api/presentations/:id/slides/:page', (req, res) => {
   }
   savePptxSlidesBulk(presentationId, remaining);
   const updated = getPptxSlides(presentationId);
+  notifyLibraryChanged('presentations', 'updated', presentationId);
   res.json({ slides: updated });
 });
 
@@ -1015,6 +1206,7 @@ app.post('/api/presentations/:id/reparse', async (req, res) => {
       engine.updatePresentation({ pptxSlide: liveSlide, totalPages: parsed.slideCount });
     }
     addLog('info', 'presentations', `Re-synced original PPTX artwork & text for "${pres.title}"`);
+    notifyLibraryChanged('presentations', 'updated', pres.id);
     res.json({ slides: parsed.slides });
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to re-parse PPTX.' });
@@ -1098,12 +1290,15 @@ app.post('/api/scripture/saved', (req, res) => {
     text: String(text),
     displayMode: displayMode === 'fullscreen' ? 'fullscreen' : 'lower-third',
   });
+  notifyLibraryChanged('scriptures', 'created', saved.id);
   res.status(201).json(saved);
 });
 
 app.delete('/api/scripture/saved/:id', (req, res) => {
-  const ok = deleteSavedScripture(Number(req.params.id));
+  const id = Number(req.params.id);
+  const ok = deleteSavedScripture(id);
   if (!ok) return res.status(404).json({ error: 'Saved scripture not found' });
+  notifyLibraryChanged('scriptures', 'deleted', id);
   res.json({ deleted: true });
 });
 
@@ -1125,18 +1320,22 @@ app.post('/api/graphics', (req, res) => {
     transition: transition || 'fade',
   });
   addLog('info', 'graphics', `Created graphic template "${created.name}"`);
+  notifyLibraryChanged('graphics', 'created', created.id);
   res.status(201).json(created);
 });
 
 app.put('/api/graphics/:id', (req, res) => {
   const updated = updateGraphicTemplate(Number(req.params.id), req.body);
   if (!updated) return res.status(404).json({ error: 'Graphic template not found' });
+  notifyLibraryChanged('graphics', 'updated', updated.id);
   res.json(updated);
 });
 
 app.delete('/api/graphics/:id', (req, res) => {
-  const ok = deleteGraphicTemplate(Number(req.params.id));
+  const id = Number(req.params.id);
+  const ok = deleteGraphicTemplate(id);
   if (!ok) return res.status(404).json({ error: 'Graphic template not found' });
+  notifyLibraryChanged('graphics', 'deleted', id);
   res.json({ deleted: true });
 });
 
@@ -1169,12 +1368,14 @@ app.post('/api/media/upload', mediaUpload.single('file'), (req, res) => {
     fileSize: req.file.size,
   });
   addLog('info', 'media', `Uploaded media "${asset.name}" (${asset.category})`);
+  notifyLibraryChanged('media', 'created', asset.id);
   res.status(201).json(asset);
 });
 
 app.put('/api/media/:id', (req, res) => {
   const updated = updateMediaAsset(Number(req.params.id), req.body);
   if (!updated) return res.status(404).json({ error: 'Media asset not found' });
+  notifyLibraryChanged('media', 'updated', updated.id);
   res.json(updated);
 });
 
@@ -1190,6 +1391,7 @@ app.delete('/api/media/:id', (req, res) => {
     }
   }
   addLog('warn', 'media', `Deleted media "${existing.name}"`);
+  notifyLibraryChanged('media', 'deleted', existing.id);
   res.json({ deleted: true });
 });
 
@@ -1204,18 +1406,22 @@ app.post('/api/services', (req, res) => {
   }
   const svc = createService(req.body);
   addLog('info', 'planner', `Created service "${svc.title}"`);
+  notifyLibraryChanged('services', 'created', svc.id);
   res.status(201).json(svc);
 });
 
 app.put('/api/services/:id', (req, res) => {
   const updated = updateService(Number(req.params.id), req.body);
   if (!updated) return res.status(404).json({ error: 'Service not found' });
+  notifyLibraryChanged('services', 'updated', updated.id);
   res.json(updated);
 });
 
 app.delete('/api/services/:id', (req, res) => {
-  const ok = deleteService(Number(req.params.id));
+  const id = Number(req.params.id);
+  const ok = deleteService(id);
   if (!ok) return res.status(404).json({ error: 'Service not found' });
+  notifyLibraryChanged('services', 'deleted', id);
   res.json({ deleted: true });
 });
 
@@ -1230,12 +1436,14 @@ app.post('/api/services/:id/segments', (req, res) => {
     linkedId: req.body.linkedId ?? null,
     linkedMeta: req.body.linkedMeta ?? null,
   });
+  notifyLibraryChanged('services', 'updated', svc.id);
   res.status(201).json(seg);
 });
 
 app.put('/api/segments/:segmentId', (req, res) => {
   const updated = updateRundownSegment(Number(req.params.segmentId), req.body);
   if (!updated) return res.status(404).json({ error: 'Segment not found' });
+  notifyLibraryChanged('services', 'updated');
   res.json(updated);
 });
 
@@ -1245,12 +1453,14 @@ app.post('/api/services/:id/reorder', (req, res) => {
     return res.status(400).json({ error: 'segmentIds array required' });
   }
   const segments = reorderRundownSegments(Number(req.params.id), segmentIds.map(Number));
+  notifyLibraryChanged('services', 'updated', Number(req.params.id));
   res.json(segments);
 });
 
 app.delete('/api/segments/:segmentId', (req, res) => {
   const ok = deleteRundownSegment(Number(req.params.segmentId));
   if (!ok) return res.status(404).json({ error: 'Segment not found' });
+  notifyLibraryChanged('services', 'updated');
   res.json({ deleted: true });
 });
 
@@ -2095,6 +2305,7 @@ app.post('/api/service-pack/import', (req, res) => {
       'backup',
       `Imported Service Pack: +${importedSongs} songs, +${importedGraphics} graphics, +${importedScriptures} scriptures, +${importedServices} services`
     );
+    notifyLibraryChanged('all', 'import');
     res.json({
       imported: true,
       importedSongs,

@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
-import type { AppSettings, BroadcastState, ObsStatus } from '../../shared/types';
+import type {
+  AppSettings,
+  BroadcastState,
+  LibraryChangedEvent,
+  LibraryEntity,
+  ObsStatus,
+} from '../../shared/types';
 
 let sharedSocket: Socket | null = null;
 let sharedRole = 'operator';
@@ -334,4 +340,32 @@ export function useBroadcastConnection(role: 'operator' | 'renderer' = 'operator
     obsStatus,
     emit,
   };
+}
+
+/**
+ * Subscribe to real-time database/library updates pushed from the backend
+ * whenever any connected laptop or peer sync creates, edits, or deletes items.
+ */
+export function useLibrarySync(
+  entities: LibraryEntity[],
+  onChanged: (evt: LibraryChangedEvent) => void
+): void {
+  const cbRef = useRef(onChanged);
+  cbRef.current = onChanged;
+  const entityKey = entities.join(',');
+
+  useEffect(() => {
+    const socket = getStudioSocket('operator');
+    const wanted = new Set(entityKey.split(',').filter(Boolean));
+    const handler = (evt: LibraryChangedEvent) => {
+      if (!evt) return;
+      if (evt.entity === 'all' || wanted.has('all') || wanted.has(evt.entity)) {
+        cbRef.current(evt);
+      }
+    };
+    socket.on('library:changed', handler);
+    return () => {
+      socket.off('library:changed', handler);
+    };
+  }, [entityKey]);
 }

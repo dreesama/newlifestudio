@@ -8,6 +8,7 @@ import {
   Network,
   Palette,
   QrCode,
+  RefreshCw,
   Save,
   Shield,
   Smartphone,
@@ -15,8 +16,15 @@ import {
   Upload,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import type { AppSettings, LogEntry, NetworkInfo, UiThemePreset } from '../../shared/types';
+import type {
+  AppSettings,
+  LogEntry,
+  NetworkInfo,
+  PeerSyncStatus,
+  UiThemePreset,
+} from '../../shared/types';
 import { apiJson, apiUpload, formatBytes } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import { applyStudioTheme, STUDIO_THEMES } from '../lib/theme';
 
 interface SettingsPageProps {
@@ -33,6 +41,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings }) => {
   const [restoreFeedback, setRestoreFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [remoteQrSvg, setRemoteQrSvg] = useState<string>('');
   const [apkInfo, setApkInfo] = useState<{ available: boolean; sizeBytes: number; updatedAt: string | null } | null>(null);
+  const [syncStatus, setSyncStatus] = useState<PeerSyncStatus | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const packInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -66,7 +77,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings }) => {
 
   const loadInfo = async () => {
     try {
-      const [net, bkp, logRows, apk] = await Promise.all([
+      const [net, bkp, logRows, apk, peerSt] = await Promise.all([
         apiJson<NetworkInfo>('/api/network'),
         apiJson<{ dbPath: string; sizeBytes: number; modifiedAt: string | null }>('/api/backup/info'),
         apiJson<LogEntry[]>('/api/logs?limit=50'),
@@ -75,11 +86,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings }) => {
           sizeBytes: 0,
           updatedAt: null,
         })),
+        apiJson<PeerSyncStatus>('/api/sync/status').catch(() => null),
       ]);
       setNetwork(net);
       setBackupInfo(bkp);
       setLogs(logRows);
       setApkInfo(apk);
+      if (peerSt) setSyncStatus(peerSt);
     } catch {
       // handled
     }
@@ -92,6 +105,42 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings }) => {
   useEffect(() => {
     void loadInfo();
   }, []);
+
+  useLibrarySync(['all'], () => {
+    apiJson<PeerSyncStatus>('/api/sync/status').then(setSyncStatus).catch(() => {});
+  });
+
+  const handleSyncNow = async () => {
+    const peerUrl = draft?.peerSync?.peerUrl?.trim() || '';
+    if (!peerUrl) {
+      setSyncMsg({ ok: false, text: 'Enter the other laptop LAN address (e.g. http://192.168.1.50:3000) first.' });
+      return;
+    }
+    setSyncBusy(true);
+    setSyncMsg(null);
+    try {
+      // Save peer URL first so auto-sync settings persist
+      if (draft) {
+        await apiJson('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ peerSync: draft.peerSync }),
+        });
+      }
+      const res = await apiJson<{ ok: boolean; message: string }>('/api/sync/now', {
+        method: 'POST',
+        body: JSON.stringify({ peerUrl }),
+      });
+      setSyncMsg({ ok: Boolean(res.ok), text: res.message });
+      await loadInfo();
+    } catch (err: unknown) {
+      setSyncMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Sync failed. Check Wi-Fi and Windows Firewall.',
+      });
+    } finally {
+      setSyncBusy(false);
+    }
+  };
 
   useEffect(() => {
     const remoteUrl = `${network?.lanBaseUrl || `http://127.0.0.1:${network?.port || 3000}`}/remote`;
@@ -383,6 +432,98 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ settings }) => {
               {copiedKey === 'fw' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               Copy PowerShell Rule
             </button>
+          </div>
+
+          {/* Two-Laptop Real-Time & Peer Database Sync */}
+          <div className="studio-rack rounded p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-semibold text-studio-ink flex items-center gap-2">
+                <RefreshCw className="w-4 h-4 text-studio-accent" /> Two-Laptop Database Sync (Lyrics &amp; Library)
+              </h2>
+              <span className="px-2 py-0.5 rounded bg-emerald-950/50 border border-emerald-700/50 text-[10px] font-semibold text-emerald-300">
+                Live Sync ON
+              </span>
+            </div>
+            <p className="text-[11px] text-studio-muted leading-relaxed">
+              <strong className="text-studio-ink">Shared Host Mode (Best for service):</strong> Open{' '}
+              <span className="font-mono text-studio-ink">
+                {network?.lanBaseUrl || `http://<Laptop-1-IP>:${port}`}
+              </span>{' '}
+              on Laptop 2. Any song, lyric edit, slide, scripture, or rundown changed on either laptop
+              syncs instantly across both screens.
+            </p>
+            <div className="bg-studio-app border border-studio rounded p-3 space-y-2.5">
+              <div className="text-[11px] font-semibold text-studio-ink">
+                Dual-Server Sync (Optional — if Laptop 2 runs its own separate server)
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  value={draft?.peerSync?.peerUrl || ''}
+                  onChange={(e) =>
+                    draft &&
+                    setDraft({
+                      ...draft,
+                      peerSync: {
+                        peerUrl: e.target.value,
+                        autoSync: Boolean(draft.peerSync?.autoSync),
+                        intervalSec: Number(draft.peerSync?.intervalSec || 10),
+                      },
+                    })
+                  }
+                  placeholder="Other laptop URL, e.g. http://192.168.1.50:3000"
+                  className="studio-input flex-1 px-2.5 py-2 rounded font-mono text-xs"
+                />
+                <button
+                  onClick={handleSyncNow}
+                  disabled={syncBusy}
+                  className="btn-primary inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded font-semibold cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncBusy ? 'animate-spin' : ''}`} />
+                  {syncBusy ? 'Syncing...' : 'Sync Both Laptops Now'}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <label className="inline-flex items-center gap-2 text-[11px] text-studio-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft?.peerSync?.autoSync)}
+                    onChange={async (e) => {
+                      if (!draft) return;
+                      const nextPeerSync = {
+                        peerUrl: draft.peerSync?.peerUrl || '',
+                        autoSync: e.target.checked,
+                        intervalSec: Number(draft.peerSync?.intervalSec || 10),
+                      };
+                      const nextDraft = { ...draft, peerSync: nextPeerSync };
+                      setDraft(nextDraft);
+                      await handleSave(nextDraft);
+                    }}
+                  />
+                  Auto-sync songs, lyrics, graphics &amp; rundowns every{' '}
+                  {draft?.peerSync?.intervalSec || 10}s + on every save
+                </label>
+                {syncStatus?.lastSyncAt && (
+                  <span
+                    className={`text-[10px] font-mono ${
+                      syncStatus.lastSyncOk ? 'text-emerald-400' : 'text-amber-300'
+                    }`}
+                  >
+                    Last sync: {new Date(syncStatus.lastSyncAt).toLocaleTimeString()}
+                  </span>
+                )}
+              </div>
+              {syncMsg && (
+                <div
+                  className={`p-2.5 rounded border text-[11px] ${
+                    syncMsg.ok
+                      ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-200'
+                      : 'bg-red-950/40 border-red-700/60 text-red-200'
+                  }`}
+                >
+                  {syncMsg.text}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="studio-rack rounded p-4 space-y-3 text-xs">

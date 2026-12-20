@@ -320,6 +320,38 @@ export interface StageDisplayStyle {
   backgroundBlur: number; // 0..24 px
 }
 
+export type LibraryEntity =
+  | 'songs'
+  | 'presentations'
+  | 'scriptures'
+  | 'graphics'
+  | 'media'
+  | 'services'
+  | 'all';
+
+export interface LibraryChangedEvent {
+  entity: LibraryEntity;
+  action: string;
+  id?: number;
+  ts: number;
+}
+
+export interface PeerSyncConfig {
+  peerUrl: string;
+  autoSync: boolean;
+  intervalSec: number;
+}
+
+export interface PeerSyncStatus {
+  peerUrl: string;
+  autoSync: boolean;
+  intervalSec: number;
+  syncing: boolean;
+  lastSyncAt: string | null;
+  lastSyncOk: boolean | null;
+  lastSyncMessage: string;
+}
+
 export interface ObsConfig {
   host: string;
   port: number;
@@ -341,6 +373,7 @@ export interface AppSettings {
   programBackdropStyle?: ProgramBackdropStyle;
   obsConfig: ObsConfig;
   obsAudioSyncOffsets?: Record<string, number>;
+  peerSync?: PeerSyncConfig;
 }
 
 export interface CameraChannelState {

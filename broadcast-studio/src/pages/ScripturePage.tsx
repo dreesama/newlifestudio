@@ -20,6 +20,7 @@ import type {
   ScriptureStyle,
 } from '../../shared/types';
 import { apiJson } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import {
   buildSafeScripturePlan,
   formatVerseWithMarker,
@@ -132,6 +133,10 @@ export const ScripturePage: React.FC<ScripturePageProps> = ({ state, settings, e
   useEffect(() => {
     void loadStatsAndSaved(translation);
   }, [translation]);
+
+  useLibrarySync(['scriptures'], () => {
+    void loadStatsAndSaved(translation);
+  });
 
   useEffect(() => {
     if (!selectedBook) return;

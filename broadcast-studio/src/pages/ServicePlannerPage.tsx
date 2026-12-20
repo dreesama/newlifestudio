@@ -22,6 +22,7 @@ import type {
   Song,
 } from '../../shared/types';
 import { apiJson } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface ServicePlannerPageProps {
@@ -112,6 +113,10 @@ export const ServicePlannerPage: React.FC<ServicePlannerPageProps> = ({
   useEffect(() => {
     void loadAll();
   }, []);
+
+  useLibrarySync(['services', 'songs', 'graphics', 'presentations'], () => {
+    void loadAll();
+  });
 
   const currentService = services.find((s) => s.id === selectedServiceId) || services[0] || null;
   const segments = currentService?.segments || [];

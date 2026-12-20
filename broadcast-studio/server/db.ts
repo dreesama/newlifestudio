@@ -205,6 +205,13 @@ db.exec(`
     file_size INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  CREATE TABLE IF NOT EXISTS sync_tombstones (
+    entity TEXT NOT NULL,
+    sync_key TEXT NOT NULL,
+    deleted_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (entity, sync_key)
+  );
 `);
 
 // Safe online schema migration for presentations.format ('pdf' | 'pptx')
@@ -315,6 +322,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     password: '',
     autoConnect: false,
   },
+  peerSync: {
+    peerUrl: '',
+    autoSync: false,
+    intervalSec: 10,
+  },
 };
 
 export function addLog(level: 'info' | 'warn' | 'error', moduleName: string, message: string): void {
@@ -394,6 +406,10 @@ export function getAppSettings(): AppSettings {
         ...DEFAULT_APP_SETTINGS.obsConfig,
         ...(parsed.obsConfig || {}),
       },
+      peerSync: {
+        ...DEFAULT_APP_SETTINGS.peerSync!,
+        ...(parsed.peerSync || {}),
+      },
     };
   } catch {
     return structuredClone(DEFAULT_APP_SETTINGS);
@@ -469,7 +485,43 @@ function mapSongRow(r: Record<string, unknown>): Song {
   };
 }
 
+export function recordSyncTombstone(entity: string, syncKey: string, deletedAt?: string): void {
+  const cleanKey = syncKey.trim().toLowerCase();
+  if (!cleanKey) return;
+  if (deletedAt) {
+    db.prepare(
+      `INSERT INTO sync_tombstones (entity, sync_key, deleted_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(entity, sync_key) DO UPDATE SET deleted_at = CASE WHEN excluded.deleted_at > sync_tombstones.deleted_at THEN excluded.deleted_at ELSE sync_tombstones.deleted_at END`
+    ).run(entity, cleanKey, deletedAt);
+  } else {
+    db.prepare(
+      `INSERT INTO sync_tombstones (entity, sync_key, deleted_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(entity, sync_key) DO UPDATE SET deleted_at = datetime('now')`
+    ).run(entity, cleanKey);
+  }
+}
+
+export function clearSyncTombstone(entity: string, syncKey: string): void {
+  const cleanKey = syncKey.trim().toLowerCase();
+  if (!cleanKey) return;
+  db.prepare('DELETE FROM sync_tombstones WHERE entity = ? AND sync_key = ?').run(entity, cleanKey);
+}
+
+export function listSyncTombstones(): Array<{ entity: string; syncKey: string; deletedAt: string }> {
+  const rows = db
+    .prepare('SELECT entity, sync_key, deleted_at FROM sync_tombstones')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    entity: String(r.entity),
+    syncKey: String(r.sync_key),
+    deletedAt: String(r.deleted_at),
+  }));
+}
+
 export function createSong(input: Omit<Song, 'id' | 'createdAt' | 'updatedAt'>): Song {
+  clearSyncTombstone('song', input.title);
   const info = db
     .prepare(
       `INSERT INTO songs (title, artist, key_signature, tempo, tags, sections_json)
@@ -489,12 +541,14 @@ export function createSong(input: Omit<Song, 'id' | 'createdAt' | 'updatedAt'>):
 export function updateSong(id: number, input: Partial<Omit<Song, 'id' | 'createdAt' | 'updatedAt'>>): Song | null {
   const existing = getSongById(id);
   if (!existing) return null;
+  const nextTitle = input.title !== undefined ? input.title.trim() : existing.title;
+  clearSyncTombstone('song', nextTitle);
   db.prepare(
     `UPDATE songs
      SET title = ?, artist = ?, key_signature = ?, tempo = ?, tags = ?, sections_json = ?, updated_at = datetime('now')
      WHERE id = ?`
   ).run(
-    input.title !== undefined ? input.title.trim() : existing.title,
+    nextTitle,
     input.artist !== undefined ? input.artist : existing.artist,
     input.keySignature !== undefined ? input.keySignature : existing.keySignature,
     input.tempo !== undefined ? input.tempo : existing.tempo,
@@ -506,8 +560,13 @@ export function updateSong(id: number, input: Partial<Omit<Song, 'id' | 'created
 }
 
 export function deleteSong(id: number): boolean {
+  const existing = getSongById(id);
   const info = db.prepare('DELETE FROM songs WHERE id = ?').run(id);
-  return Number(info.changes) > 0;
+  if (Number(info.changes) > 0 && existing) {
+    recordSyncTombstone('song', existing.title);
+    return true;
+  }
+  return false;
 }
 
 // --- Presentations CRUD ---
@@ -1388,4 +1447,321 @@ export function deleteReelProject(id: number): ReelProject | null {
     fileSize: Number(row.file_size),
     createdAt: String(row.created_at),
   };
+}
+
+// --- Multi-Laptop Peer Database Synchronization ---
+export interface SyncSnapshotPayload {
+  version: number;
+  exportedAt: string;
+  songs: Song[];
+  graphics: GraphicTemplate[];
+  savedScriptures: SavedScriptureSlide[];
+  services: ServiceRundown[];
+  tombstones: Array<{ entity: string; syncKey: string; deletedAt: string }>;
+}
+
+export interface SyncMergeResult {
+  changed: boolean;
+  addedSongs: number;
+  updatedSongs: number;
+  deletedSongs: number;
+  addedGraphics: number;
+  updatedGraphics: number;
+  addedScriptures: number;
+  addedServices: number;
+  updatedServices: number;
+}
+
+export function checkpointDatabase(): void {
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // ignore if locked
+  }
+}
+
+export function getSyncSnapshot(): SyncSnapshotPayload {
+  return {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    songs: listSongs(),
+    graphics: listGraphicsTemplates(),
+    savedScriptures: listSavedScriptures(),
+    services: listServices(),
+    tombstones: listSyncTombstones(),
+  };
+}
+
+function normalizeSqlTime(ts?: string | null): string {
+  if (!ts) return '1970-01-01 00:00:00';
+  // Convert ISO '2026-12-20T03:00:00.000Z' to SQLite datetime '2026-12-20 03:00:00' for lexicographical comparison
+  return String(ts).replace('T', ' ').replace(/\.\d+Z?$/, '').replace(/Z$/, '').trim();
+}
+
+export function mergeSyncSnapshot(payload: Partial<SyncSnapshotPayload>): SyncMergeResult {
+  const result: SyncMergeResult = {
+    changed: false,
+    addedSongs: 0,
+    updatedSongs: 0,
+    deletedSongs: 0,
+    addedGraphics: 0,
+    updatedGraphics: 0,
+    addedScriptures: 0,
+    addedServices: 0,
+    updatedServices: 0,
+  };
+
+  // 1. Merge tombstones first
+  const localTombstones = new Map<string, string>();
+  for (const t of listSyncTombstones()) {
+    localTombstones.set(`${t.entity}|${t.syncKey}`, normalizeSqlTime(t.deletedAt));
+  }
+  if (Array.isArray(payload.tombstones)) {
+    for (const t of payload.tombstones) {
+      if (!t?.entity || !t?.syncKey || !t?.deletedAt) continue;
+      const key = `${t.entity}|${String(t.syncKey).trim().toLowerCase()}`;
+      const ts = normalizeSqlTime(t.deletedAt);
+      const prev = localTombstones.get(key);
+      if (!prev || ts > prev) {
+        recordSyncTombstone(t.entity, t.syncKey, ts);
+        localTombstones.set(key, ts);
+      }
+    }
+  }
+
+  // 2. Sync Songs / Lyrics (insert new, update newer lyrics, apply newer deletions)
+  const existingSongsByKey = new Map<string, Song>();
+  for (const s of listSongs()) {
+    existingSongsByKey.set(s.title.trim().toLowerCase(), s);
+  }
+
+  // Apply song tombstones to existing songs if deleted AFTER local updatedAt
+  for (const [k, s] of existingSongsByKey.entries()) {
+    const delAt = localTombstones.get(`song|${k}`);
+    if (delAt && delAt > normalizeSqlTime(s.updatedAt)) {
+      db.prepare('DELETE FROM songs WHERE id = ?').run(s.id);
+      existingSongsByKey.delete(k);
+      result.deletedSongs++;
+      result.changed = true;
+    }
+  }
+
+  if (Array.isArray(payload.songs)) {
+    for (const incoming of payload.songs) {
+      const title = String(incoming?.title || '').trim();
+      if (!title) continue;
+      const key = title.toLowerCase();
+      const incUpdated = normalizeSqlTime(incoming.updatedAt || incoming.createdAt);
+      const delAt = localTombstones.get(`song|${key}`);
+      if (delAt && delAt >= incUpdated) continue; // Tombstone wins over older song copy
+
+      const sections = Array.isArray(incoming.sections) ? incoming.sections : [];
+      const sectionsJson = JSON.stringify(sections);
+      const existing = existingSongsByKey.get(key);
+
+      if (!existing) {
+        db.prepare(
+          `INSERT INTO songs (title, artist, key_signature, tempo, tags, sections_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          title,
+          String(incoming.artist || ''),
+          String(incoming.keySignature || ''),
+          String(incoming.tempo || ''),
+          String(incoming.tags || ''),
+          sectionsJson,
+          normalizeSqlTime(incoming.createdAt || incUpdated),
+          incUpdated
+        );
+        clearSyncTombstone('song', title);
+        result.addedSongs++;
+        result.changed = true;
+      } else {
+        const curUpdated = normalizeSqlTime(existing.updatedAt);
+        const contentDiffers =
+          existing.artist !== String(incoming.artist || '') ||
+          existing.keySignature !== String(incoming.keySignature || '') ||
+          existing.tempo !== String(incoming.tempo || '') ||
+          existing.tags !== String(incoming.tags || '') ||
+          JSON.stringify(existing.sections) !== sectionsJson;
+        if (contentDiffers && incUpdated > curUpdated) {
+          db.prepare(
+            `UPDATE songs
+             SET title = ?, artist = ?, key_signature = ?, tempo = ?, tags = ?, sections_json = ?, updated_at = ?
+             WHERE id = ?`
+          ).run(
+            title,
+            String(incoming.artist || ''),
+            String(incoming.keySignature || ''),
+            String(incoming.tempo || ''),
+            String(incoming.tags || ''),
+            sectionsJson,
+            incUpdated,
+            existing.id
+          );
+          result.updatedSongs++;
+          result.changed = true;
+        }
+      }
+    }
+  }
+
+  // 3. Sync Graphics Templates
+  if (Array.isArray(payload.graphics)) {
+    const existingByName = new Map<string, GraphicTemplate>();
+    for (const g of listGraphicsTemplates()) {
+      existingByName.set(g.name.trim().toLowerCase(), g);
+    }
+    for (const incoming of payload.graphics) {
+      const name = String(incoming?.name || '').trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      const incUpdated = normalizeSqlTime(incoming.updatedAt || incoming.createdAt);
+      const fieldsObj = incoming.fields && typeof incoming.fields === 'object' ? incoming.fields : {};
+      const fieldsJson = JSON.stringify(fieldsObj);
+      const existing = existingByName.get(key);
+
+      if (!existing) {
+        db.prepare(
+          `INSERT INTO graphics_templates (name, type, fields_json, background_url, transition, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          name,
+          String(incoming.type || 'announcement'),
+          fieldsJson,
+          typeof incoming.backgroundUrl === 'string' ? incoming.backgroundUrl : null,
+          String(incoming.transition || 'fade'),
+          normalizeSqlTime(incoming.createdAt || incUpdated),
+          incUpdated
+        );
+        result.addedGraphics++;
+        result.changed = true;
+      } else {
+        const curUpdated = normalizeSqlTime(existing.updatedAt);
+        const contentDiffers =
+          existing.type !== incoming.type ||
+          JSON.stringify(existing.fields) !== fieldsJson ||
+          (existing.backgroundUrl || null) !== (incoming.backgroundUrl || null) ||
+          existing.transition !== incoming.transition;
+        if (contentDiffers && incUpdated > curUpdated) {
+          db.prepare(
+            `UPDATE graphics_templates
+             SET type = ?, fields_json = ?, background_url = ?, transition = ?, updated_at = ?
+             WHERE id = ?`
+          ).run(
+            String(incoming.type || existing.type),
+            fieldsJson,
+            typeof incoming.backgroundUrl === 'string' ? incoming.backgroundUrl : null,
+            String(incoming.transition || existing.transition),
+            incUpdated,
+            existing.id
+          );
+          result.updatedGraphics++;
+          result.changed = true;
+        }
+      }
+    }
+  }
+
+  // 4. Sync Saved Scriptures
+  if (Array.isArray(payload.savedScriptures)) {
+    const existingRefs = new Set(
+      listSavedScriptures().map((sc) => `${sc.reference.trim().toLowerCase()}|${sc.translation.toLowerCase()}`)
+    );
+    for (const sc of payload.savedScriptures) {
+      const reference = String(sc?.reference || '').trim();
+      const text = String(sc?.text || '').trim();
+      const translation = String(sc?.translation || 'KJV');
+      const key = `${reference.toLowerCase()}|${translation.toLowerCase()}`;
+      if (!reference || !text || existingRefs.has(key)) continue;
+      createSavedScripture({
+        reference,
+        book: String(sc.book || reference),
+        chapter: Number(sc.chapter || 1),
+        verseRange: String(sc.verseRange || '1'),
+        translation,
+        text,
+        displayMode: sc.displayMode === 'fullscreen' ? 'fullscreen' : 'lower-third',
+      });
+      existingRefs.add(key);
+      result.addedScriptures++;
+      result.changed = true;
+    }
+  }
+
+  // 5. Sync Service Rundowns & Segments
+  if (Array.isArray(payload.services)) {
+    const existingSvcs = new Map<string, ServiceRundown>();
+    for (const sv of listServices()) {
+      existingSvcs.set(`${sv.title.trim().toLowerCase()}|${sv.serviceDate || ''}`, sv);
+    }
+    for (const sv of payload.services) {
+      const title = String(sv?.title || '').trim();
+      if (!title) continue;
+      const serviceDate = String(sv.serviceDate || '');
+      const key = `${title.toLowerCase()}|${serviceDate}`;
+      const incUpdated = normalizeSqlTime(sv.updatedAt || sv.createdAt);
+      const existing = existingSvcs.get(key);
+
+      if (!existing) {
+        const created = createService({
+          title,
+          subtitle: String(sv.subtitle || ''),
+          serviceDate,
+          theme: String(sv.theme || ''),
+          scripture: String(sv.scripture || ''),
+        });
+        if (Array.isArray(sv.segments)) {
+          for (const seg of sv.segments) {
+            addRundownSegment(created.id, {
+              title: String(seg?.title || 'Segment'),
+              segmentType: seg?.segmentType || 'note',
+              durationMinutes: Math.max(1, Number(seg?.durationMinutes || 5)),
+              notes: String(seg?.notes || ''),
+              linkedId: null,
+              linkedMeta: typeof seg?.linkedMeta === 'string' ? seg.linkedMeta : null,
+            });
+          }
+        }
+        db.prepare('UPDATE services SET updated_at = ? WHERE id = ?').run(incUpdated, created.id);
+        result.addedServices++;
+        result.changed = true;
+      } else {
+        const curUpdated = normalizeSqlTime(existing.updatedAt);
+        const incSegs = Array.isArray(sv.segments) ? sv.segments : [];
+        const sigA = JSON.stringify(
+          existing.segments.map((s) => [s.title, s.segmentType, s.durationMinutes, s.notes, s.linkedMeta])
+        );
+        const sigB = JSON.stringify(
+          incSegs.map((s) => [s.title, s.segmentType, s.durationMinutes, s.notes, s.linkedMeta ?? null])
+        );
+        if (incUpdated > curUpdated && (sigA !== sigB || existing.theme !== sv.theme || existing.subtitle !== sv.subtitle)) {
+          db.prepare(
+            `UPDATE services SET subtitle = ?, theme = ?, scripture = ?, updated_at = ? WHERE id = ?`
+          ).run(
+            String(sv.subtitle || ''),
+            String(sv.theme || ''),
+            String(sv.scripture || ''),
+            incUpdated,
+            existing.id
+          );
+          db.prepare('DELETE FROM rundown_segments WHERE service_id = ?').run(existing.id);
+          for (const seg of incSegs) {
+            addRundownSegment(existing.id, {
+              title: String(seg?.title || 'Segment'),
+              segmentType: seg?.segmentType || 'note',
+              durationMinutes: Math.max(1, Number(seg?.durationMinutes || 5)),
+              notes: String(seg?.notes || ''),
+              linkedId: null,
+              linkedMeta: typeof seg?.linkedMeta === 'string' ? seg.linkedMeta : null,
+            });
+          }
+          result.updatedServices++;
+          result.changed = true;
+        }
+      }
+    }
+  }
+
+  return result;
 }

@@ -52,7 +52,7 @@ function resolveFontCss(family: StageDisplayStyle['fontFamily']): string {
 
 interface StageContentSnapshot {
   key: string;
-  kind: 'lyrics' | 'scripture' | 'speaker' | 'standby';
+  kind: 'lyrics' | 'lyrics-flow' | 'scripture' | 'speaker' | 'standby';
   lines: string[];
   nextLines: string[];
   scriptureRef: string;
@@ -64,6 +64,301 @@ interface StageContentSnapshot {
   scriptureSecondaryText?: string;
   presentationTitle: string;
 }
+
+type FlowBlockRole =
+  | 'entering-below'
+  | 'entering-above'
+  | 'active'
+  | 'next'
+  | 'exiting-up'
+  | 'exiting-down';
+
+interface FlowBlock {
+  uid: string;
+  slideIdx: number;
+  lines: string[];
+  role: FlowBlockRole;
+  targetRole: 'active' | 'next' | 'exiting-up' | 'exiting-down';
+}
+
+interface Flow2x2TeleprompterProps {
+  songId: number | null;
+  slideIndex: number;
+  lines: string[];
+  nextLines: string[];
+  cfg: StageDisplayStyle;
+  fontCss: string;
+  textShadowCss?: string;
+}
+
+/**
+ * Continuous Apple-Music-style 2+2 Morphing Lyric Teleprompter.
+ * Keeps each lyric pair mounted under a stable slide UID so when advancing:
+ * - Top 2 lines glide softly upward & fade out
+ * - Bottom 2 lines physically glide up, grow & brighten into the active top lines (zero duplication!)
+ * - New upcoming 2 lines gently rise & fade into the bottom slot
+ */
+const Flow2x2Teleprompter: React.FC<Flow2x2TeleprompterProps> = ({
+  songId,
+  slideIndex,
+  lines,
+  nextLines,
+  cfg,
+  fontCss,
+  textShadowCss,
+}) => {
+  const linesKey = lines.join('\n');
+  const nextLinesKey = nextLines.join('\n');
+  const hasNext = nextLines.length > 0;
+
+  const songGenRef = useRef(0);
+  const prevSongIdRef = useRef<number | null>(songId);
+  const prevSlideIdxRef = useRef<number>(slideIndex);
+  const cleanupTimerRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  const [blocks, setBlocks] = useState<FlowBlock[]>(() => {
+    const initial: FlowBlock[] = [
+      {
+        uid: `0:${slideIndex}`,
+        slideIdx: slideIndex,
+        lines,
+        role: 'active',
+        targetRole: 'active',
+      },
+    ];
+    if (nextLines.length > 0) {
+      initial.push({
+        uid: `0:${slideIndex + 1}`,
+        slideIdx: slideIndex + 1,
+        lines: nextLines,
+        role: 'next',
+        targetRole: 'next',
+      });
+    }
+    return initial;
+  });
+
+  useEffect(() => {
+    const songChanged = prevSongIdRef.current !== songId;
+    const prevIdx = prevSlideIdxRef.current;
+    const delta = slideIndex - prevIdx;
+
+    if (songChanged) {
+      songGenRef.current += 1;
+      prevSongIdRef.current = songId;
+    }
+    prevSlideIdxRef.current = slideIndex;
+
+    const gen = songGenRef.current;
+    const activeUid = `${gen}:${slideIndex}`;
+    const nextUid = `${gen}:${slideIndex + 1}`;
+    const movingBackward = !songChanged && delta < 0;
+
+    setBlocks((prev) => {
+      const byUid = new Map<string, FlowBlock>();
+      const out: FlowBlock[] = [];
+
+      // 1. Transition existing mounted blocks smoothly based on whether they stay or exit
+      for (const b of prev) {
+        if (b.uid === activeUid) {
+          const updated: FlowBlock = {
+            ...b,
+            lines,
+            role: 'active',
+            targetRole: 'active',
+          };
+          byUid.set(updated.uid, updated);
+          out.push(updated);
+        } else if (nextLines.length > 0 && b.uid === nextUid) {
+          const updated: FlowBlock = {
+            ...b,
+            lines: nextLines,
+            role: 'next',
+            targetRole: 'next',
+          };
+          byUid.set(updated.uid, updated);
+          out.push(updated);
+        } else {
+          // Determine graceful exit direction: older slides glide up & fade, newer slides glide down & fade
+          const exitRole: 'exiting-up' | 'exiting-down' =
+            b.role === 'exiting-up' || b.role === 'exiting-down'
+              ? b.role
+              : movingBackward
+                ? 'exiting-down'
+                : 'exiting-up';
+          out.push({
+            ...b,
+            role: exitRole,
+            targetRole: exitRole,
+          });
+        }
+      }
+
+      // 2. Mount newly arriving active slide (on song switch, jump, or Previous)
+      if (!byUid.has(activeUid)) {
+        out.push({
+          uid: activeUid,
+          slideIdx: slideIndex,
+          lines,
+          role: movingBackward ? 'entering-above' : 'entering-below',
+          targetRole: 'active',
+        });
+      }
+
+      // 3. Mount newly arriving bottom upcoming slide (rises softly from below)
+      if (nextLines.length > 0 && !byUid.has(nextUid)) {
+        out.push({
+          uid: nextUid,
+          slideIdx: slideIndex + 1,
+          lines: nextLines,
+          role: 'entering-below',
+          targetRole: 'next',
+        });
+      }
+
+      return out;
+    });
+
+    // Trigger double-RAF promotion so entering blocks commit their initial off-slot transform first
+    if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = window.requestAnimationFrame(() => {
+        setBlocks((curr) =>
+          curr.map((b) =>
+            b.role === 'entering-below' || b.role === 'entering-above'
+              ? { ...b, role: b.targetRole }
+              : b
+          )
+        );
+      });
+    });
+
+    // Clean up exited blocks after the 580ms morph finishes
+    if (cleanupTimerRef.current) window.clearTimeout(cleanupTimerRef.current);
+    cleanupTimerRef.current = window.setTimeout(() => {
+      setBlocks((curr) =>
+        curr.filter((b) => b.role !== 'exiting-up' && b.role !== 'exiting-down')
+      );
+    }, 660);
+  }, [songId, slideIndex, linesKey, nextLinesKey]);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current) window.cancelAnimationFrame(rafRef.current);
+      if (cleanupTimerRef.current) window.clearTimeout(cleanupTimerRef.current);
+    };
+  }, []);
+
+  // Scale dynamically in container-height units so top & bottom pairs never overlap even at extra-large TV font sizes
+  const baseCqh = (cfg.fontSize * 0.94) / 10.8;
+  const activeHalfH = baseCqh * cfg.lineHeight * 1.05;
+  const activeY = hasNext ? -Math.max(15.5, Math.min(22, activeHalfH * 1.38)) : 0;
+  const nextY = Math.max(18.5, Math.min(25, activeHalfH * 1.62));
+  const exitUpY = activeY - 21;
+  const exitDownY = nextY + 18;
+  const dividerTopPct = 50 + (activeY + nextY) * 0.5;
+
+  const getRoleStyle = (role: FlowBlockRole): React.CSSProperties => {
+    const isEntering = role === 'entering-below' || role === 'entering-above';
+    const isActive = role === 'active';
+    const isNext = role === 'next';
+
+    let yCqh = activeY;
+    let scale = 1;
+    let opacity = 1;
+    let color = cfg.textColor;
+
+    if (role === 'active') {
+      yCqh = activeY;
+      scale = hasNext ? 1 : 1.05;
+      opacity = 1;
+      color = cfg.textColor;
+    } else if (role === 'next') {
+      yCqh = nextY;
+      scale = 0.68;
+      opacity = 0.56;
+      color = cfg.nextTextColor || '#A1A1AA';
+    } else if (role === 'exiting-up') {
+      yCqh = exitUpY;
+      scale = 0.88;
+      opacity = 0;
+      color = cfg.textColor;
+    } else if (role === 'exiting-down') {
+      yCqh = exitDownY;
+      scale = 0.6;
+      opacity = 0;
+      color = cfg.nextTextColor || '#A1A1AA';
+    } else if (role === 'entering-below') {
+      yCqh = exitDownY;
+      scale = 0.62;
+      opacity = 0;
+      color = cfg.nextTextColor || '#A1A1AA';
+    } else if (role === 'entering-above') {
+      yCqh = exitUpY;
+      scale = 0.9;
+      opacity = 0;
+      color = cfg.textColor;
+    }
+
+    return {
+      position: 'absolute',
+      left: '50%',
+      top: '50%',
+      width: '94cqw',
+      transform: `translate3d(-50%, calc(-50% + ${yCqh.toFixed(2)}cqh), 0) scale(${scale})`,
+      opacity,
+      color,
+      zIndex: isActive ? 20 : isNext ? 10 : 5,
+      pointerEvents: 'none',
+      willChange: 'transform, opacity',
+      transition: isEntering
+        ? 'none'
+        : 'transform 580ms cubic-bezier(0.22, 1, 0.36, 1), opacity 500ms cubic-bezier(0.22, 1, 0.36, 1), color 480ms ease',
+    };
+  };
+
+  return (
+    <div className="relative w-full h-full overflow-hidden">
+      {/* Subtle horizontal divider breathing gently between active top lines & upcoming bottom lines */}
+      <div
+        className="absolute left-1/2 -translate-x-1/2 pointer-events-none"
+        style={{
+          top: `${dividerTopPct.toFixed(2)}%`,
+          width: '28cqw',
+          height: '1px',
+          background:
+            'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.24) 50%, rgba(255,255,255,0) 100%)',
+          opacity: hasNext ? 1 : 0,
+          transition: 'opacity 450ms ease, top 500ms cubic-bezier(0.22, 1, 0.36, 1)',
+        }}
+      />
+
+      {blocks.map((block) => (
+        <div key={block.uid} style={getRoleStyle(block.role)}>
+          <div className="w-full flex flex-col items-center text-center" style={{ gap: '1.05cqh' }}>
+            {block.lines.map((line, i) => (
+              <div
+                key={i}
+                className="font-bold tracking-tight w-full"
+                style={{
+                  fontFamily: fontCss,
+                  fontSize: `${baseCqh.toFixed(2)}cqh`,
+                  lineHeight: cfg.lineHeight,
+                  textTransform: cfg.uppercase ? 'uppercase' : 'none',
+                  textShadow: textShadowCss,
+                  textWrap: 'balance',
+                }}
+              >
+                {line}
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+};
 
 interface StageDisplayCanvasProps {
   state: BroadcastState;
@@ -185,6 +480,19 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
       };
     }
     if (hasLyricsLive && displayLines.length > 0) {
+      if (cfg.mode === 'flow-2x2') {
+        return {
+          key: 'lyrics|flow-2x2',
+          kind: 'lyrics-flow',
+          lines: displayLines,
+          nextLines,
+          scriptureRef: '',
+          scriptureRange: '',
+          scriptureTranslation: '',
+          scriptureText: '',
+          presentationTitle: '',
+        };
+      }
       return {
         key: `lyrics|${cfg.mode}|${state.lyrics.songId}|${displayLines.join('\n')}|${nextLines.join('\n')}`,
         kind: 'lyrics',
@@ -256,6 +564,9 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
       fadeTimerRef.current = window.setTimeout(() => {
         setExitingSnapshot(null);
       }, 620);
+    } else {
+      // Keep latest snapshot content up to date (e.g. for continuous 2+2 flow if operator hits Blank/Clear)
+      lastSnapshotRef.current = currentSnapshot;
     }
   }, [currentSnapshot]);
 
@@ -289,7 +600,107 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
 
   const camChannel = state.cameras?.channels?.[cfg.backgroundCamSlot || '1'];
 
-  const renderSnapshotBody = (snap: StageContentSnapshot) => {
+  const renderSnapshotBody = (snap: StageContentSnapshot, isExiting = false) => {
+    if (snap.kind === 'lyrics-flow') {
+      if (!isExiting) {
+        return (
+          <Flow2x2Teleprompter
+            songId={state.lyrics.songId}
+            slideIndex={state.lyrics.livestreamSlideIndex}
+            lines={state.lyrics.livestreamLines}
+            nextLines={state.lyrics.nextLivestreamLines || []}
+            cfg={cfg}
+            fontCss={fontCss}
+            textShadowCss={textShadowCss}
+          />
+        );
+      }
+      // Static frozen mirror matching exact Flow2x2 positions for smooth Blank / Standby / Scripture fadeout
+      const hasNextFrozen = snap.nextLines.length > 0;
+      const baseCqh = (cfg.fontSize * 0.94) / 10.8;
+      const activeHalfH = baseCqh * cfg.lineHeight * 1.05;
+      const activeY = hasNextFrozen ? -Math.max(15.5, Math.min(22, activeHalfH * 1.38)) : 0;
+      const nextY = Math.max(18.5, Math.min(25, activeHalfH * 1.62));
+      const dividerTopPct = 50 + (activeY + nextY) * 0.5;
+      return (
+        <div className="relative w-full h-full overflow-hidden">
+          {hasNextFrozen && (
+            <div
+              className="absolute left-1/2 -translate-x-1/2 pointer-events-none"
+              style={{
+                top: `${dividerTopPct.toFixed(2)}%`,
+                width: '28cqw',
+                height: '1px',
+                background:
+                  'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.24) 50%, rgba(255,255,255,0) 100%)',
+              }}
+            />
+          )}
+          <div
+            style={{
+              position: 'absolute',
+              left: '50%',
+              top: '50%',
+              width: '94cqw',
+              transform: `translate3d(-50%, calc(-50% + ${activeY.toFixed(2)}cqh), 0) scale(${hasNextFrozen ? 1 : 1.05})`,
+              color: cfg.textColor,
+            }}
+          >
+            <div className="w-full flex flex-col items-center text-center" style={{ gap: '1.05cqh' }}>
+              {snap.lines.map((line, i) => (
+                <div
+                  key={i}
+                  className="font-bold tracking-tight w-full"
+                  style={{
+                    fontFamily: fontCss,
+                    fontSize: `${baseCqh.toFixed(2)}cqh`,
+                    lineHeight: cfg.lineHeight,
+                    textTransform: cfg.uppercase ? 'uppercase' : 'none',
+                    textShadow: textShadowCss,
+                    textWrap: 'balance',
+                  }}
+                >
+                  {line}
+                </div>
+              ))}
+            </div>
+          </div>
+          {hasNextFrozen && (
+            <div
+              style={{
+                position: 'absolute',
+                left: '50%',
+                top: '50%',
+                width: '94cqw',
+                transform: `translate3d(-50%, calc(-50% + ${nextY.toFixed(2)}cqh), 0) scale(0.68)`,
+                opacity: 0.56,
+                color: cfg.nextTextColor || '#A1A1AA',
+              }}
+            >
+              <div className="w-full flex flex-col items-center text-center" style={{ gap: '1.05cqh' }}>
+                {snap.nextLines.map((line, i) => (
+                  <div
+                    key={i}
+                    className="font-bold tracking-tight w-full"
+                    style={{
+                      fontFamily: fontCss,
+                      fontSize: `${baseCqh.toFixed(2)}cqh`,
+                      lineHeight: cfg.lineHeight,
+                      textTransform: cfg.uppercase ? 'uppercase' : 'none',
+                      textShadow: textShadowCss,
+                      textWrap: 'balance',
+                    }}
+                  >
+                    {line}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
     if (snap.kind === 'speaker') {
       return (
         <div className="w-full flex flex-col items-center justify-center" style={{ gap: '3.6cqh', maxWidth: '90cqw' }}>
@@ -727,36 +1138,28 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
           padding: showHeader ? '1.8cqh 3.4cqw 3.8cqh 3.4cqw' : '3.2cqh 3.4cqw',
         }}
       >
-        {/* Outgoing Slide dissolving softly out (glides gently up in 2+2 Flow mode!) */}
+        {/* Outgoing Slide dissolving softly out */}
         {exitingSnapshot && (
           <div
             key={`out-${exitingSnapshot.key}`}
-            className={`absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none ${
-              cfg.mode === 'flow-2x2' && exitingSnapshot.kind === 'lyrics'
-                ? 'anim-flow-out'
-                : 'anim-stage-out'
-            }`}
+            className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none anim-stage-out"
             style={{
               padding: showHeader ? '1.8cqh 3.4cqw 3.8cqh 3.4cqw' : '3.2cqh 3.4cqw',
             }}
           >
-            {renderSnapshotBody(exitingSnapshot)}
+            {renderSnapshotBody(exitingSnapshot, true)}
           </div>
         )}
 
         {/* Incoming Active Slide dissolving smoothly in */}
         <div
           key={`in-${currentSnapshot.key}`}
-          className={`absolute inset-0 flex flex-col items-center justify-center text-center ${
-            cfg.mode === 'flow-2x2' && currentSnapshot.kind === 'lyrics'
-              ? 'anim-flow-in'
-              : 'anim-stage-in'
-          }`}
+          className="absolute inset-0 flex flex-col items-center justify-center text-center anim-stage-in"
           style={{
             padding: showHeader ? '1.8cqh 3.4cqw 3.8cqh 3.4cqw' : '3.2cqh 3.4cqw',
           }}
         >
-          {renderSnapshotBody(currentSnapshot)}
+          {renderSnapshotBody(currentSnapshot, false)}
         </div>
       </div>
 

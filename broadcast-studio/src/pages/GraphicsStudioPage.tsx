@@ -32,6 +32,7 @@ import type {
   TransitionType,
 } from '../../shared/types';
 import { apiJson, apiUpload } from '../lib/api';
+import { useLibrarySync } from '../lib/socket';
 import {
   applyGraphicDesignPatch,
   extractGraphicDesign,
@@ -328,6 +329,10 @@ export const GraphicsStudioPage: React.FC<GraphicsStudioPageProps> = ({
   useEffect(() => {
     void loadAll();
   }, []);
+
+  useLibrarySync(['graphics', 'media'], () => {
+    void loadAll();
+  });
 
   const filteredTemplates = useMemo(() => {
     return templates.filter((tpl) => {
