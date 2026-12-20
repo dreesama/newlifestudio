@@ -127,8 +127,8 @@ const io = new SocketIOServer(httpServer, {
     origin: '*',
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   },
-  pingInterval: 10000,
-  pingTimeout: 20000,
+  pingInterval: 15000,
+  pingTimeout: 45000,
   perMessageDeflate: false,
   httpCompression: false,
 });

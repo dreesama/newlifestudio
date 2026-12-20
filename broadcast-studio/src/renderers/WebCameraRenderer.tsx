@@ -26,9 +26,9 @@ const QUALITY_PRESETS: Record<
   QualityPresetId,
   { label: string; width: number; height: number; fps: number; maxBitrate: number }
 > = {
-  '1080p60': { label: '1080p 60', width: 1920, height: 1080, fps: 60, maxBitrate: 8_000_000 },
-  '1080p30': { label: '1080p 30', width: 1920, height: 1080, fps: 30, maxBitrate: 6_000_000 },
-  '720p60': { label: '720p 60', width: 1280, height: 720, fps: 60, maxBitrate: 4_500_000 },
+  '1080p60': { label: '1080p 60', width: 1920, height: 1080, fps: 60, maxBitrate: 6_000_000 },
+  '1080p30': { label: '1080p 30', width: 1920, height: 1080, fps: 30, maxBitrate: 4_000_000 },
+  '720p60': { label: '720p 60', width: 1280, height: 720, fps: 60, maxBitrate: 3_500_000 },
 };
 
 function preferHardwareH264(pc: RTCPeerConnection) {
@@ -56,7 +56,7 @@ function preferHardwareH264(pc: RTCPeerConnection) {
 export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlot }) => {
   const [slot, setSlot] = useState<'1' | '2' | '3'>(initialSlot);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
-  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p60');
+  const [qualityId, setQualityId] = useState<QualityPresetId>('1080p30');
   const [streaming, setStreaming] = useState(true);
   const [socketConnected, setSocketConnected] = useState(false);
   const [cameraReady, setCameraReady] = useState(false);
@@ -76,6 +76,7 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
   const streamRef = useRef<MediaStream | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const slotRef = useRef<'1' | '2' | '3'>(initialSlot);
   const qualityRef = useRef<QualityPresetId>(qualityId);
 
@@ -104,6 +105,7 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
       } catch {}
     }
     peersRef.current.clear();
+    pendingIceRef.current.clear();
     setViewerCount(0);
   };
 
@@ -134,7 +136,12 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
-        params.encodings[0].maxBitrate = preset.maxBitrate;
+        const peerCount = Math.max(1, peersRef.current.size);
+        const scaledBitrate =
+          peerCount > 1
+            ? Math.max(1_800_000, Math.round(preset.maxBitrate / Math.sqrt(peerCount)))
+            : preset.maxBitrate;
+        params.encodings[0].maxBitrate = scaledBitrate;
         params.encodings[0].maxFramerate = preset.fps;
         (params as unknown as { degradationPreference?: string }).degradationPreference =
           'maintain-framerate';
@@ -157,14 +164,23 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (
+        pc.connectionState === 'failed' ||
+        pc.connectionState === 'closed' ||
+        pc.iceConnectionState === 'failed' ||
+        pc.iceConnectionState === 'closed'
+      ) {
         try {
           pc.close();
         } catch {}
-        peersRef.current.delete(watcherId);
-        setViewerCount(peersRef.current.size);
+        if (peersRef.current.get(watcherId) === pc) {
+          peersRef.current.delete(watcherId);
+          pendingIceRef.current.delete(watcherId);
+          setViewerCount(peersRef.current.size);
+        }
       }
     };
+    pc.oniceconnectionstatechange = pc.onconnectionstatechange;
 
     try {
       const offer = await pc.createOffer();
@@ -207,7 +223,8 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
 
     sock.on('disconnect', () => {
       setSocketConnected(false);
-      closeAllPeers();
+      // Do NOT kill active peer-to-peer WebRTC streams on brief signaling Wi-Fi blips!
+      // Live video keeps flowing to OBS/Studio while Socket.IO reconnects in the background.
     });
 
     sock.on('webrtc:watcherJoined', ({ watcherId, slot: reqSlot }: { watcherId: string; slot: string }) => {
@@ -232,6 +249,15 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
       if (!pc) return;
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        const queued = pendingIceRef.current.get(from);
+        if (queued && queued.length > 0) {
+          pendingIceRef.current.delete(from);
+          for (const cand of queued) {
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(cand));
+            } catch {}
+          }
+        }
       } catch {
         // ignore stale answer
       }
@@ -240,6 +266,12 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
     sock.on('webrtc:ice', async ({ from, candidate }: { from: string; candidate: RTCIceCandidateInit }) => {
       const pc = peersRef.current.get(from);
       if (!pc || !candidate) return;
+      if (!pc.remoteDescription) {
+        const list = pendingIceRef.current.get(from) || [];
+        list.push(candidate);
+        pendingIceRef.current.set(from, list);
+        return;
+      }
       try {
         await pc.addIceCandidate(new RTCIceCandidate(candidate));
       } catch {
@@ -260,19 +292,47 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
     const nav = navigator as unknown as {
       wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
     };
-    if (nav.wakeLock) {
-      nav.wakeLock
-        .request('screen')
-        .then((wl) => {
-          lock = wl;
-        })
-        .catch(() => {});
-    }
+    const requestWakeLock = () => {
+      if (nav.wakeLock && document.visibilityState === 'visible') {
+        nav.wakeLock
+          .request('screen')
+          .then((wl) => {
+            lock = wl;
+          })
+          .catch(() => {});
+      }
+    };
+    requestWakeLock();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        requestWakeLock();
+        const track = streamRef.current?.getVideoTracks()[0];
+        if (!track || track.readyState === 'ended') {
+          setOrientTick((n) => n + 1);
+        } else if (socketRef.current?.connected) {
+          const s = track.getSettings?.();
+          socketRef.current.emit('webrtc:broadcasterJoin', {
+            slot: slotRef.current,
+            width: s?.width || QUALITY_PRESETS[qualityRef.current].width,
+            height: s?.height || QUALITY_PRESETS[qualityRef.current].height,
+            fps: Math.round(s?.frameRate || QUALITY_PRESETS[qualityRef.current].fps),
+            deviceName: deviceLabel,
+          });
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     // Re-lock landscape camera resolution automatically whenever the phone is turned sideways
+    let lastLandscape = window.innerWidth >= window.innerHeight;
     const onOrientChange = () => {
       window.setTimeout(() => {
-        setOrientTick((n) => n + 1);
-      }, 300);
+        const nowLandscape = window.innerWidth >= window.innerHeight;
+        if (nowLandscape !== lastLandscape) {
+          lastLandscape = nowLandscape;
+          setOrientTick((n) => n + 1);
+        }
+      }, 450);
     };
     window.addEventListener('orientationchange', onOrientChange);
     try {
@@ -280,9 +340,27 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
       ori?.lock?.('landscape')?.catch(() => {});
     } catch {}
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('orientationchange', onOrientChange);
       lock?.release().catch(() => {});
     };
+  }, []);
+
+  // Periodic keepalive stats heartbeat so server & monitors stay synced
+  useEffect(() => {
+    const hb = window.setInterval(() => {
+      const sock = socketRef.current;
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (!sock?.connected || !track || track.readyState === 'ended') return;
+      const s = track.getSettings?.();
+      sock.emit('webrtc:broadcasterStats', {
+        slot: slotRef.current,
+        width: s?.width || QUALITY_PRESETS[qualityRef.current].width,
+        height: s?.height || QUALITY_PRESETS[qualityRef.current].height,
+        fps: Math.round(s?.frameRate || QUALITY_PRESETS[qualityRef.current].fps),
+      });
+    }, 15000);
+    return () => window.clearInterval(hb);
   }, []);
 
   // Acquire hardware 1080p 30/60fps camera stream
@@ -327,6 +405,14 @@ export const WebCameraRenderer: React.FC<WebCameraRendererProps> = ({ initialSlo
         streamRef.current = mediaStream;
         const track = mediaStream.getVideoTracks()[0];
         if (track) {
+          // Auto-recover if Android/iOS temporarily reclaims the camera sensor
+          track.onended = () => {
+            if (!cancelled) {
+              window.setTimeout(() => {
+                setOrientTick((n) => n + 1);
+              }, 1000);
+            }
+          };
           // Optimize encoder for motion smoothness / sharpness
           if ('contentHint' in track) {
             (track as MediaStreamTrack & { contentHint: string }).contentHint = 'motion';
