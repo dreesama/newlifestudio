@@ -282,7 +282,7 @@ export interface SanctuaryLyricsStyle {
   uppercase: boolean;
 }
 
-export type StageDisplayMode = 'flow-2x2' | 'stanza-4' | 'scripture' | 'slides' | 'speaker';
+export type StageDisplayMode = 'flow-2x2' | 'stanza-4' | 'scripture' | 'slides' | 'video-loop' | 'speaker';
 export type StageBackgroundType = 'solid' | 'ambient' | 'media' | 'live-cam';
 export type ProgramBackdropType = 'live-matte' | 'media' | 'solid';
 export type ProgramBackdropMotif = 'none' | 'silk-waves' | 'horizon-rays' | 'studio-grid' | 'starlight';
@@ -318,6 +318,9 @@ export interface StageDisplayStyle {
   backgroundCamSlot: '1' | '2' | '3';
   backgroundOpacity: number; // 10..100 %
   backgroundBlur: number; // 0..24 px
+  loopVideoUrl?: string | null;
+  loopVideoMuted?: boolean;
+  loopVideoFit?: 'cover' | 'contain';
 }
 
 export type LibraryEntity =

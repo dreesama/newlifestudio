@@ -29,6 +29,9 @@ export const DEFAULT_STAGE_STYLE: StageDisplayStyle = {
   backgroundCamSlot: '1',
   backgroundOpacity: 38,
   backgroundBlur: 3,
+  loopVideoUrl: '/media/files/thanksgiving-live-loop-1080p60.mp4',
+  loopVideoMuted: true,
+  loopVideoFit: 'cover',
 };
 
 const isVideoAsset = (url?: string | null) =>
@@ -405,8 +408,26 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
       (state.presentation.pptxSlide || state.presentation.fileUrl)
   );
   const showingSlidesNow = cfg.mode === 'slides' && hasLiveSlide;
+  const activeLoopVideoUrl =
+    cfg.loopVideoUrl ||
+    state.videoLoop?.fileUrl ||
+    '/media/files/thanksgiving-live-loop-1080p60.mp4';
+  const showingLoopVideoNow = cfg.mode === 'video-loop' && Boolean(activeLoopVideoUrl);
 
   const currentSnapshot: StageContentSnapshot = useMemo(() => {
+    if (cfg.mode === 'video-loop') {
+      return {
+        key: 'standby-video-loop',
+        kind: 'standby',
+        lines: [],
+        nextLines: [],
+        scriptureRef: '',
+        scriptureRange: '',
+        scriptureTranslation: '',
+        scriptureText: '',
+        presentationTitle: '',
+      };
+    }
     if (cfg.mode === 'slides') {
       return {
         key: 'standby-slides',
@@ -586,7 +607,7 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
   const activeHeaderTitle = (cfg.headerTitle || '').trim();
   const showingScriptureNow = currentSnapshot.kind === 'scripture';
   const activeSongTitle =
-    showingScriptureNow || showingSlidesNow
+    showingScriptureNow || showingSlidesNow || showingLoopVideoNow
       ? ''
       : cfg.showSongTitle && state.lyrics.visible && state.lyrics.songTitle
         ? state.lyrics.songTitle
@@ -596,6 +617,7 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
   const showHeader =
     !showingScriptureNow &&
     !showingSlidesNow &&
+    !showingLoopVideoNow &&
     (cfg.showLogo || Boolean(activeHeaderTitle) || Boolean(activeSongTitle) || cfg.showClock);
 
   const camChannel = state.cameras?.channels?.[cfg.backgroundCamSlot || '1'];
@@ -1198,6 +1220,27 @@ export const StageDisplayCanvas: React.FC<StageDisplayCanvasProps> = ({
             )}
             <SlideTweakOverlay tweak={state.presentation.tweak} />
           </div>
+        )}
+      </div>
+
+      {/* === LAYER 2C: CLEAN FULLSCREEN LOOP VIDEO MODE (SMOOTH FADE IN/OUT) === */}
+      <div
+        className="absolute inset-0 z-[26] bg-black overflow-hidden pointer-events-none"
+        style={{
+          opacity: showingLoopVideoNow ? 1 : 0,
+          transition: 'opacity 520ms cubic-bezier(0.22, 1, 0.36, 1)',
+        }}
+      >
+        {showingLoopVideoNow && activeLoopVideoUrl && (
+          <video
+            key={activeLoopVideoUrl}
+            src={activeLoopVideoUrl}
+            autoPlay
+            loop
+            muted={previewMode ? true : cfg.loopVideoMuted !== false}
+            playsInline
+            className={`w-full h-full ${cfg.loopVideoFit === 'contain' ? 'object-contain' : 'object-cover'}`}
+          />
         )}
       </div>
 
