@@ -1,0 +1,7 @@
+# Runtime local admin store & temp files
+data/site-store.json
+data/*.tmp
+*.tsbuildinfo
+node_modules/
+dist/
+.vite/

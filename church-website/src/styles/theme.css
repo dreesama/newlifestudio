@@ -1,0 +1,95 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-serif: "Bricolage Grotesque", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-paper: #FFFFFF;
+  --color-stone: #F4F3EE;
+  --color-stone-deep: #E8E5DC;
+  --color-sage-wash: #EAF2EC;
+  --color-emerald: #135E3B;
+  --color-emerald-hover: #0D472C;
+  --color-leaf: #60BC67;
+  --color-ink: #101612;
+  --color-ink-muted: #525E57;
+  --color-rule: #E3E1DA;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+  }
+
+  html {
+    background-color: #FFFFFF;
+    color: #101612;
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    overflow-x: hidden;
+    background-color: #FFFFFF;
+    color: #101612;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: "Bricolage Grotesque", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-weight: 700;
+    letter-spacing: -0.035em;
+  }
+}
+
+/* Effortless Editorial Link Underline */
+.nav-underline {
+  position: relative;
+}
+.nav-underline::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -4px;
+  width: 100%;
+  height: 1.5px;
+  background-color: currentColor;
+  transform: scaleX(0);
+  transform-origin: right center;
+  transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.nav-underline:hover::after,
+.nav-underline[data-active="true"]::after {
+  transform: scaleX(1);
+  transform-origin: left center;
+}
+
+/* Crisp 0px Editorial Photo Container */
+.photo-frame {
+  overflow: hidden;
+  background-color: #E8E5DC;
+}
+.photo-frame img {
+  transition: transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.photo-frame:hover img {
+  transform: scale(1.04);
+}
+
+/* Smooth Editorial Hero Scrim (keeps bright photos vivid while anchoring crisp white typography) */
+.hero-scrim-top {
+  background: linear-gradient(180deg, rgba(16, 22, 18, 0.56) 0%, rgba(16, 22, 18, 0.16) 45%, rgba(16, 22, 18, 0) 100%);
+}
+.hero-scrim-bottom {
+  background: linear-gradient(0deg, rgba(16, 22, 18, 0.78) 0%, rgba(16, 22, 18, 0.38) 45%, rgba(16, 22, 18, 0) 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .photo-frame img {
+    transition: none;
+  }
+}
